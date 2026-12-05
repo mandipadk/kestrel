@@ -59,7 +59,7 @@ struct WelcomeView: View {
             return
         }
         message = nil
-        await model.install(key, raw: code)
+        await model.setUp(key, raw: code)
         if let err = model.error { message = err }
     }
 }

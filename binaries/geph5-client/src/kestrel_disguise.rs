@@ -38,16 +38,92 @@ pub struct DisguiseDialer {
     pub addrs: Vec<SocketAddr>,
 }
 
-/// The addresses to try, in order: what the lookup found, then the ones
-/// looked up earlier (the TLS name is the same, so either reaches the edge).
-fn addresses(looked_up: Option<Vec<SocketAddr>>, earlier: &[SocketAddr]) -> Vec<SocketAddr> {
-    let mut out = looked_up.unwrap_or_default();
-    for a in earlier {
-        if !out.contains(a) {
-            out.push(*a);
+/// How long each new address waits for the ones already trying before it
+/// joins them (a dead address doesn't hold up a live one).
+const STAGGER: Duration = Duration::from_millis(250);
+
+/// Connects to the first of the host's addresses to answer. The addresses
+/// looked up earlier start at once, beginning at a different one each time
+/// (a dead one doesn't always go first); the lookup runs alongside, and what
+/// it finds goes to the front of the queue. A new address starts every
+/// `STAGGER` while the others are still trying. The TLS name is the host
+/// either way, so any of them reaches only the real edge.
+async fn connect_first(
+    host: &str,
+    port: u16,
+    earlier: &[SocketAddr],
+) -> io::Result<(tokio::net::TcpStream, SocketAddr)> {
+    use futures_util::stream::FuturesUnordered;
+    use rand::Rng;
+
+    let mut queue: std::collections::VecDeque<SocketAddr> = {
+        let mut v = earlier.to_vec();
+        if v.len() > 1 {
+            let start = rand::rng().random_range(0..v.len());
+            v.rotate_left(start);
+        }
+        v.into()
+    };
+    let lookup = tokio::time::timeout(LOOKUP, tokio::net::lookup_host((host.to_string(), port)));
+    tokio::pin!(lookup);
+    let mut lookup_note: Option<String> = None;
+    let mut tried: Vec<SocketAddr> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    let mut connecting = FuturesUnordered::new();
+    let mut stagger = tokio::time::interval(STAGGER);
+    stagger.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        if lookup_note.is_some() && queue.is_empty() && connecting.is_empty() {
+            break;
+        }
+        tokio::select! {
+            r = &mut lookup, if lookup_note.is_none() => {
+                lookup_note = Some(match r {
+                    Ok(Ok(found)) => {
+                        let found: Vec<SocketAddr> = found.collect();
+                        let n = found.len();
+                        for a in found.into_iter().rev() {
+                            if !tried.contains(&a) && !queue.contains(&a) {
+                                queue.push_front(a);
+                            }
+                        }
+                        format!("found {n}")
+                    }
+                    Ok(Err(err)) => {
+                        tracing::debug!(host, err = debug(&err), "could not look up the disguised address");
+                        format!("lookup failed: {err}")
+                    }
+                    Err(_) => {
+                        tracing::debug!(host, "looking up the disguised address took too long");
+                        format!("lookup took over {}s", LOOKUP.as_secs())
+                    }
+                });
+            }
+            _ = stagger.tick(), if !queue.is_empty() => {
+                let a = queue.pop_front().expect("queue is not empty");
+                tried.push(a);
+                connecting.push(async move { (a, tokio::time::timeout(CONNECT, tokio::net::TcpStream::connect(a)).await) });
+            }
+            Some((a, r)) = connecting.next(), if !connecting.is_empty() => match r {
+                Ok(Ok(tcp)) => {
+                    let source = if earlier.contains(&a) { "looked up before the tunnel" } else { "lookup" };
+                    tracing::debug!(host, addr = %a, source, "reached the disguised address");
+                    return Ok((tcp, a));
+                }
+                Ok(Err(err)) => errors.push(format!("{a}: {err}")),
+                Err(_) => errors.push(format!("{a}: no answer in {}s", CONNECT.as_secs())),
+            },
         }
     }
-    out
+    let note = lookup_note.unwrap_or_default();
+    Err(if tried.is_empty() {
+        io::Error::new(io::ErrorKind::NotFound, format!("{host} has no address ({note})"))
+    } else {
+        io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            format!("{host}: no address answered ({note}; {})", errors.join(", ")),
+        )
+    })
 }
 
 /// Splits a `wss://` URL into its host, port and path, or None if it is
@@ -100,35 +176,10 @@ impl Dialer for DisguiseDialer {
     async fn dial(&self) -> io::Result<DisguisePipe> {
         let bad = |e: String| io::Error::new(io::ErrorKind::InvalidInput, e);
         let (host, port, _) = parse_url(&self.url).ok_or_else(|| bad("not a wss:// address".into()))?;
-        let looked_up = match tokio::time::timeout(LOOKUP, tokio::net::lookup_host((host.as_str(), port))).await {
-            Ok(Ok(found)) => Some(found.collect::<Vec<_>>()),
-            Ok(Err(err)) => {
-                tracing::debug!(host = host.as_str(), err = debug(err), "could not look up the disguised address");
-                None
-            }
-            Err(_) => {
-                tracing::debug!(host = host.as_str(), "looking up the disguised address took too long");
-                None
-            }
-        };
-        let candidates = addresses(looked_up, &self.addrs);
-        if candidates.is_empty() {
-            return Err(bad(format!("{host} has no address")));
-        }
-        let mut last = None;
-        let mut connected = None;
-        for addr in candidates {
-            match tokio::time::timeout(CONNECT, tokio::net::TcpStream::connect(addr)).await {
-                Ok(Ok(tcp)) => {
-                    connected = Some((tcp, addr));
-                    break;
-                }
-                Ok(Err(err)) => last = Some(err),
-                Err(_) => last = Some(io::Error::new(io::ErrorKind::TimedOut, format!("{addr} did not answer"))),
-            }
-        }
-        let (tcp, addr) = connected
-            .ok_or_else(|| last.unwrap_or_else(|| bad(format!("{host} has no address"))))?;
+        // addresses looked up beforehand only ever stand in for a wss:// name
+        // (plain ws:// is loopback-only, for tests)
+        let earlier: &[SocketAddr] = if self.url.starts_with("wss://") { &self.addrs } else { &[] };
+        let (tcp, addr) = connect_first(&host, port, earlier).await?;
         tcp.set_nodelay(true)?;
         let stream: Box<dyn Duplex> = if self.url.starts_with("wss://") {
             let name = ServerName::try_from(host.clone()).map_err(|e| bad(e.to_string()))?;
@@ -257,17 +308,70 @@ impl Pipe for DisguisePipe {
 mod tests {
     use super::*;
 
-    #[test]
-    fn addresses_looked_up_earlier_stand_in_for_a_lookup_that_fails() {
-        let a: SocketAddr = "104.21.25.78:443".parse().unwrap();
-        let b: SocketAddr = "172.67.223.249:443".parse().unwrap();
-        // the lookup inside the tunnel hung or failed: the earlier ones
-        assert_eq!(addresses(None, &[a, b]), [a, b]);
-        // it worked: its answer first, then the earlier ones not already there
-        assert_eq!(addresses(Some(vec![b]), &[a, b]), [b, a]);
-        // nothing anywhere
-        assert!(addresses(None, &[]).is_empty());
-        assert!(addresses(Some(vec![]), &[]).is_empty());
+    /// An edge that reads the TLS ClientHello, reports the name it asked
+    /// for, and hangs up (the dial then fails at TLS, which is fine here).
+    async fn sni_edge() -> (SocketAddr, tokio::sync::oneshot::Receiver<Option<String>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let acceptor =
+                tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), tcp);
+            if let Ok(start) = acceptor.await {
+                let _ = tx.send(start.client_hello().server_name().map(str::to_string));
+            }
+        });
+        (addr, rx)
+    }
+
+    #[tokio::test]
+    async fn an_address_looked_up_earlier_is_dialled_with_the_real_name() {
+        // the name has no address anywhere; only the earlier address leads to
+        // the edge, and the TLS name must still be the edge's own
+        let (addr, sni) = sni_edge().await;
+        let dialer = DisguiseDialer {
+            url: "wss://kestrel-test.invalid/k".into(),
+            addrs: vec![addr],
+        };
+        let started = std::time::Instant::now();
+        let _ = tokio::time::timeout(Duration::from_secs(10), dialer.dial()).await;
+        let name = tokio::time::timeout(Duration::from_secs(5), sni).await.unwrap().unwrap();
+        assert_eq!(name.as_deref(), Some("kestrel-test.invalid"));
+        // it didn't wait for the lookup to give up first
+        assert!(started.elapsed() < LOOKUP, "took {:?}", started.elapsed());
+    }
+
+    #[tokio::test]
+    async fn a_dead_address_does_not_hold_up_a_live_one() {
+        let (addr, sni) = sni_edge().await;
+        // 192.0.2.1 (TEST-NET-1) answers nothing; whichever goes first, the
+        // live edge must be reached well before the dead one gives up
+        let dialer = DisguiseDialer {
+            url: "wss://kestrel-test.invalid/k".into(),
+            addrs: vec!["192.0.2.1:443".parse().unwrap(), addr],
+        };
+        let started = std::time::Instant::now();
+        let _ = tokio::time::timeout(Duration::from_secs(10), dialer.dial()).await;
+        let name = tokio::time::timeout(Duration::from_secs(5), sni).await.unwrap().unwrap();
+        assert_eq!(name.as_deref(), Some("kestrel-test.invalid"));
+        assert!(started.elapsed() < CONNECT, "took {:?}", started.elapsed());
+    }
+
+    #[tokio::test]
+    async fn plain_ws_never_uses_addresses_looked_up_earlier() {
+        // a plain-text upgrade (with its secret path) must never go to an
+        // address from the list: only to the loopback port in the URL
+        let (addr, sni) = sni_edge().await;
+        let dialer = DisguiseDialer {
+            url: "ws://127.0.0.1:9/k/secret".into(),
+            addrs: vec![addr],
+        };
+        assert!(dialer.dial().await.is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), sni).await.is_err(),
+            "the earlier address was dialled"
+        );
     }
 
     #[tokio::test]

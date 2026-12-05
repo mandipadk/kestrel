@@ -500,7 +500,16 @@ pub(crate) fn disguised_dialer(url: &str, addrs: &[String], pubkey: &VerifyingKe
     SosistabDialer {
         inner: crate::kestrel_disguise::DisguiseDialer {
             url: url.to_string(),
-            addrs: addrs.iter().filter_map(|a| a.parse().ok()).collect(),
+            addrs: addrs
+                .iter()
+                .filter_map(|a| {
+                    let parsed = a.parse().ok();
+                    if parsed.is_none() {
+                        tracing::warn!(addr = a.as_str(), "ignoring a malformed disguised address");
+                    }
+                    parsed
+                })
+                .collect(),
         }
         .dynamic(),
         cookie: Cookie::new(&geph5_misc_rpc::kestrel::stealth_cookie(pubkey.as_bytes())),

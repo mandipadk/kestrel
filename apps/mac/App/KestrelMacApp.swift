@@ -110,7 +110,10 @@ struct MenuBarLabel: View {
                     return
                 }
                 await model.load()
-                if model.device == nil {
+                // a configuration macOS couldn't read is not "no key": the
+                // model reads it again by itself; setting up anew would add a
+                // second VPN configuration
+                if model.device == nil && !model.settingsUnreadable {
                     SetupView.open(openWindow)
                 } else {
                     // keep the tunnel extension installed and current

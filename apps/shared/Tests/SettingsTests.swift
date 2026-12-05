@@ -62,21 +62,48 @@ final class SettingsTests: XCTestCase {
         // once the exits are known, the setting applies
         model.exits = twoExits
         XCTAssertTrue(model.config(for: key).contains(#""link":"disguised""#))
+        // pinned to an exit with no disguised address: direct, even though
+        // the other exit has one (it would never learn its own otherwise)
+        model.exits = [twoExits[0], KestrelExit(c: "Frankfurt", e: "192.0.2.2:443", k: key2)]
+        model.exitChoice = "Frankfurt"
+        XCTAssertFalse(model.disguiseUsable)
+        XCTAssertFalse(model.config(for: key).contains("\"link\""))
+        model.exitChoice = "Chicago"
+        XCTAssertTrue(model.config(for: key).contains(#""link":"disguised""#))
+        model.exitChoice = nil
         model.link = nil
         model.exits = twoExits.map { KestrelExit(c: $0.c, e: $0.e, k: $0.k) }
         XCTAssertFalse(model.showsDisguise)
+    }
+
+    func testANewSetupCodeReplacesTheExitListButKeepsLearntDisguises() {
+        // learnt before: Chicago's disguised address, and an exit since retired
+        let known = [twoExits[0], KestrelExit(c: "Paris", e: "192.0.2.3:443", k: String(repeating: "d", count: 64))]
+        // the new code lists both current exits, Frankfurt with its address, Chicago without
+        let code = [KestrelExit(c: "Chicago", e: "192.0.2.1:443", k: key1), twoExits[1]]
+        let next = TunnelModel.exits(fromCode: code, keeping: known)
+        XCTAssertEqual(next.map(\.c), ["Chicago", "Frankfurt"], "the code's list replaces the old one")
+        XCTAssertEqual(next.map(\.d), ["wss://edge.example.dev/a", "wss://edge-fra.example.dev/b"])
     }
 
     func testTheTunnelLooksDisguisedAddressesUpBeforeItStarts() throws {
         XCTAssertEqual(Engine.hostAndPort("wss://edge.example.dev/a")?.0, "edge.example.dev")
         XCTAssertEqual(Engine.hostAndPort("wss://edge.example.dev:8443/a")?.1, 8443)
         XCTAssertNil(Engine.hostAndPort("https://edge.example.dev/a"))
+        XCTAssertEqual(Engine.hostAndPort("wss://[::1]:8443/a")?.0, "::1")
         XCTAssertEqual(Engine.lookup("localhost", port: 443).first, "127.0.0.1:443")
+        XCTAssertEqual(Engine.lookup("::1", port: 443), ["[::1]:443"])
+        // several at once, each with its own answer, in order
+        let both = Engine.lookupAll([("localhost", 443), ("kestrel-test.invalid", 443)])
+        XCTAssertEqual(both.count, 2)
+        XCTAssertEqual(both[0].first, "127.0.0.1:443")
+        XCTAssertEqual(both[1], [])
 
         let exits = [KestrelExit(c: "Chicago", e: "192.0.2.1:443", k: key1, d: "wss://localhost/a"),
                      KestrelExit(c: "Frankfurt", e: "192.0.2.2:443", k: key2)]
         let key = device(exits: exits)
         let cache = FileManager.default.temporaryDirectory.appendingPathComponent("kestrel-settings-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: cache) }
         let prepared = try Engine.prepare(configJSON: key.clientConfig(exits: exits, choice: nil), cacheDirectory: cache)
         let cfg = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(prepared.utf8)) as? [String: Any])
         let list = try XCTUnwrap((cfg["kestrel_device"] as? [String: Any])?["exits"] as? [[String: Any]])

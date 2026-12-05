@@ -1,13 +1,17 @@
 #!/bin/bash
 # Kestrel: "Always disguise" never strands a device. Runs a client the way a
-# device does (the watch's probe key, a SOCKS port) against each live exit:
+# device does (the watch's probe key, a SOCKS port) against each live exit
+# that has a disguised address:
 #   1. always disguised, but its exit list has no disguised address (a device
-#      set up from an old code): it must connect directly, and say so;
+#      set up from an old code): it must connect directly, and say why;
 #   2. always disguised with the real disguised address: it must connect over it;
-#   3. always disguised, the disguised address's name can't be looked up, but
-#      the addresses the Apple tunnel looks up beforehand are given: it must
-#      still connect over the disguise.
-# --control <old client>: case 1 must fail with a client from before the fix.
+#   3. always disguised, every name lookup hangs (what a lookup inside the
+#      Apple tunnel does before the link is up), but the addresses the tunnel
+#      looks up beforehand are given: it must still connect over the disguise;
+#   4. always disguised and pinned to this exit, which has no disguised
+#      address on the device while the other exit has one: direct, not stuck.
+# --control <old client>: cases 1 and 3 must fail with a client from before
+# the fix, for the reason each case is about (read from its log).
 #
 #   always-disguised-test.sh <client> [--control <old client>]
 set -uo pipefail
@@ -17,12 +21,40 @@ CONTROL=""
 STATE=/var/lib/kestrel
 WORK=$(mktemp -d)
 PIDS=()
-cleanup() { for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null; done; wait 2>/dev/null; rm -rf "$WORK"; }
+BLACKHOLE=""
+cleanup() {
+  for p in ${PIDS[@]+"${PIDS[@]}"}; do kill "$p" 2>/dev/null; done
+  # clients run as root under sudo, and the silent resolver: stop them by name
+  sudo -n pkill -f -- "--config $WORK/" 2>/dev/null
+  [[ -n $BLACKHOLE ]] && sudo -n kill "$BLACKHOLE" 2>/dev/null
+  wait 2>/dev/null
+  rm -rf "$WORK"
+}
 trap cleanup EXIT
 
 free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'; }
 
-# config <city> <case> <port>: the probe device, always disguised, one exit
+# A resolver on 127.0.0.9:53 that takes every query and never answers.
+echo 'nameserver 127.0.0.9' > "$WORK/resolv.conf"
+sudo -n python3 -c '
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("127.0.0.9", 53))
+t = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+t.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+t.bind(("127.0.0.9", 53)); t.listen(64)
+import threading
+def tcp():
+    held = []
+    while True:
+        c, _ = t.accept(); held.append(c)
+threading.Thread(target=tcp, daemon=True).start()
+while True:
+    s.recvfrom(4096)' &
+BLACKHOLE=$!
+sleep 1
+
+# config <city> <case> <port>: the probe device, always disguised
 config() {
   python3 - "$STATE/probe.yaml" "$STATE/exits.json" "$1" "$2" "$3" "$WORK/$1-$2-$3.db" <<'PY'
 import json, socket, sys, yaml
@@ -31,16 +63,22 @@ cfg = yaml.safe_load(open(sys.argv[1]))
 exits = json.load(open(sys.argv[2]))
 city, case, port = sys.argv[3], sys.argv[4], sys.argv[5]
 target = dict(next(e for e in exits if e["city"] == city))
+others = [dict(e) for e in exits if e["city"] != city]
+listed = [target]
 if case == "no-disguise":
     target.pop("disguise", None)
 elif case == "unresolvable":
-    # the edge's real addresses, as the tunnel looks them up before it starts;
-    # the name in the URL stays real (the TLS name), but lookups of it fail:
-    # the client is run with a resolver that answers nothing (see below)
-    host = urlsplit(target["disguise"]).hostname
-    target["disguise_addrs"] = sorted({f"{a[4][0]}:443" for a in socket.getaddrinfo(host, 443, socket.AF_INET, socket.SOCK_STREAM)})
+    # the edge's real addresses, as the tunnel looks them up before it
+    # starts; the name in the URL stays real (it is the TLS name)
+    u = urlsplit(target["disguise"])
+    target["disguise_addrs"] = sorted({f"{a[4][0]}:{u.port or 443}" for a in socket.getaddrinfo(u.hostname, u.port or 443, socket.AF_INET, socket.SOCK_STREAM)})
+elif case == "pinned-no-disguise":
+    target.pop("disguise", None)
+    if not any(o.get("disguise") for o in others):
+        sys.exit("no other exit has a disguised address")
+    listed = [target] + others
 dev = cfg["kestrel_device"]
-dev["exits"] = [target]
+dev["exits"] = listed
 dev["exit_choice"] = city
 dev["stealth"] = True
 dev["link"] = "disguised"
@@ -55,22 +93,22 @@ print(yaml.safe_dump(cfg))
 PY
 }
 
-# run <client> <city> <case> -> "ok <link>" (direct|disguised) or "fail"
+# run <label> <client> <city> <case> -> "ok <link>" (direct|disguised) or
+# "fail"; the client's log is left at $WORK/<label>-<city>-<case>.log
 run() {
-  local client=$1 city=$2 case=$3 port cfg out pid link=""
+  local label=$1 client=$2 city=$3 case=$4 port cfg out pid link="" log
   port=$(free_port)
   cfg=$WORK/$city-$case-$port.yaml
+  log=$WORK/$label-$city-$case.log
   config "$city" "$case" "$port" > "$cfg" || { echo fail; return; }
   if [[ $case == unresolvable ]]; then
-    # every name lookup fails, for this client only: in its own mount
-    # namespace /etc/resolv.conf names a resolver nothing answers on (this is
-    # what a lookup inside the Apple tunnel amounts to before the link is up)
-    echo 'nameserver 127.0.0.9' > "$WORK/resolv.conf"
-    sudo -n unshare --mount bash -c "
+    # every name lookup hangs, for this client only: in its own mount
+    # namespace /etc/resolv.conf names the silent resolver
+    sudo -n RUST_LOG=geph5_client=debug unshare --mount bash -c "
       mount --bind '$WORK/resolv.conf' /etc/resolv.conf &&
-      exec '$client' --config '$cfg'" > "$WORK/$city-$case.log" 2>&1 &
+      exec '$client' --config '$cfg'" > "$log" 2>&1 &
   else
-    "$client" --config "$cfg" > "$WORK/$city-$case.log" 2>&1 &
+    RUST_LOG=geph5_client=debug "$client" --config "$cfg" > "$log" 2>&1 &
   fi
   pid=$!
   PIDS+=("$pid")
@@ -89,24 +127,44 @@ print(json.loads(s.makefile().readline())["result"].get("link", "?"))' "$((port 
     sleep 2
   done
   kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
-  # the namespaced client runs as root under sudo: stop it by its config
   sudo -n pkill -f -- "--config $cfg" 2>/dev/null
   echo "$result"
 }
 
 FAIL=0
-expect() { # expect <label> <got> <want prefix>
-  if [[ $2 == $3* ]]; then echo "  PASS $1: $2"; else echo "  FAIL $1: got '$2', want '$3'"; FAIL=1; fi
+# expect <label> <got> <want prefix> [<log> <pattern the log must contain>]
+expect() {
+  local why=""
+  if [[ $2 != $3* ]]; then
+    echo "  FAIL $1: got '$2', want '$3'"; FAIL=1; return
+  fi
+  if [[ -n ${4:-} ]]; then
+    if ! sed -E 's/\x1b\[[0-9;]*m//g' "$4" | grep -qE "$5"; then
+      echo "  FAIL $1: $2, but the log doesn't say /$5/"; FAIL=1; return
+    fi
+    why=" (log: /$5/)"
+  fi
+  echo "  PASS $1: $2$why"
 }
 
-for city in $(python3 -c 'import json; print(" ".join(e["city"] for e in json.load(open("/var/lib/kestrel/exits.json")) if e.get("disguise")))'); do
+CITIES=$(python3 -c 'import json; print(" ".join(e["city"] for e in json.load(open("/var/lib/kestrel/exits.json")) if e.get("disguise")))')
+[[ -n $CITIES ]] || { echo "no exit has a disguised address: nothing to test"; exit 1; }
+for city in $CITIES; do
   echo "$city:"
-  expect "always disguised, no disguised address known" "$(run "$CLIENT" "$city" no-disguise)" "ok direct"
-  expect "always disguised, real disguised address" "$(run "$CLIENT" "$city" real)" "ok disguised"
-  expect "always disguised, name can't be looked up" "$(run "$CLIENT" "$city" unresolvable)" "ok disguised"
+  L=$WORK/new-$city
+  expect "always disguised, no disguised address known" "$(run new "$CLIENT" "$city" no-disguise)" "ok direct" \
+    "$L-no-disguise.log" "no usable disguised address yet: connecting directly"
+  expect "always disguised, real disguised address" "$(run new "$CLIENT" "$city" real)" "ok disguised"
+  expect "always disguised, every lookup hangs" "$(run new "$CLIENT" "$city" unresolvable)" "ok disguised" \
+    "$L-unresolvable.log" "reached the disguised address.*looked up before the tunnel"
+  expect "always disguised, pinned here, only the other exit disguised" "$(run new "$CLIENT" "$city" pinned-no-disguise)" "ok direct" \
+    "$L-pinned-no-disguise.log" "no usable disguised address yet: connecting directly"
   if [[ -n $CONTROL ]]; then
-    expect "control: old client, no disguised address known" "$(run "$CONTROL" "$city" no-disguise)" "fail"
-    expect "control: old client, name can't be looked up" "$(run "$CONTROL" "$city" unresolvable)" "fail"
+    C=$WORK/old-$city
+    expect "control: old client, no disguised address known" "$(run old "$CONTROL" "$city" no-disguise)" "fail" \
+      "$C-no-disguise.log" "has no disguised address"
+    expect "control: old client, every lookup hangs" "$(run old "$CONTROL" "$city" unresolvable)" "fail" \
+      "$C-unresolvable.log" "did not answer in time|failed to lookup|lookup"
   fi
 done
 [[ $FAIL == 0 ]] && echo "always-disguised test: all passed" || { echo "always-disguised test: FAILED"; exit 1; }

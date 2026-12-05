@@ -24,7 +24,7 @@ struct KestrelApp: App {
                         model.error = DeviceKey.decode(code).failureMessage
                         return
                     }
-                    Task { await model.install(key, raw: code) }
+                    Task { await model.setUp(key, raw: code) }
                 }
                 .onChange(of: phase) { phase in
                     if phase == .active { Task { await model.refreshReport() } }
@@ -46,8 +46,16 @@ struct RootView: View {
     var body: some View {
         ZStack {
             Ink.bg.ignoresSafeArea()
-            if !model.loaded {
-                ProgressView().tint(Ink.muted)
+            if !model.loaded || (model.device == nil && model.settingsUnreadable) {
+                // still loading, or iOS didn't hand back the VPN settings yet
+                // (the model reads them again): not the moment to ask for a key
+                VStack(spacing: 16) {
+                    ProgressView().tint(Ink.muted)
+                    if model.loaded, let error = model.error {
+                        Text(error).font(.geist(14)).foregroundStyle(Ink.muted)
+                            .multilineTextAlignment(.center).padding(.horizontal, 32)
+                    }
+                }
             } else if model.device == nil {
                 WelcomeView()
                     .transition(.opacity)

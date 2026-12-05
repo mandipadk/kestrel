@@ -10,7 +10,7 @@ extension TunnelModel {
         case .success(let key):
             Task {
                 await TunnelExtension.shared.activate()
-                await install(key, raw: code.trimmingCharacters(in: .whitespacesAndNewlines))
+                await setUp(key, raw: code.trimmingCharacters(in: .whitespacesAndNewlines))
             }
         case .failure(let problem):
             error = problem.message

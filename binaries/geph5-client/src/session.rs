@@ -479,6 +479,14 @@ async fn run_connected(
 
 /// Kestrel: ends the sessions opened before the device had an exit list, so
 /// its connections start over on the list (one exit for all of them).
+/// Ends every session, so new ones are dialled with what the engine knows now
+/// (a disguised address just learnt).
+pub(crate) fn close_all_sessions(ctx: &AnyCtx<Config>) {
+    for (_, session) in ctx.get(CURRENT_SESSIONS).lock().iter() {
+        session.early_dead.set();
+    }
+}
+
 pub(crate) fn close_sessions_without_exit(ctx: &AnyCtx<Config>) {
     for (_, session) in ctx.get(CURRENT_SESSIONS).lock().iter() {
         if session.exit_idx.is_none() {

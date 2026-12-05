@@ -118,18 +118,36 @@ fn well_formed(e: &KestrelExit) -> bool {
 fn merged(current: &[KestrelExit], told: &[KestrelExit]) -> Option<Vec<KestrelExit>> {
     let mut next = current.to_vec();
     for e in told.iter().filter(|e| well_formed(e)) {
+        // looked-up addresses are this device's own: never take an exit's
+        let mut e = e.clone();
+        e.disguise_addrs.clear();
         match next.iter_mut().find(|c| c.pubkey.eq_ignore_ascii_case(&e.pubkey)) {
             Some(known) => {
                 if e.disguise.is_some() && known.disguise != e.disguise {
-                    // the addresses looked up for the old name no longer apply
-                    known.disguise.clone_from(&e.disguise);
-                    known.disguise_addrs.clear();
+                    // a new secret path on the same edge keeps its addresses;
+                    // a different edge's name needs its own
+                    if !same_edge(known.disguise.as_deref(), e.disguise.as_deref()) {
+                        known.disguise_addrs.clear();
+                    }
+                    known.disguise = e.disguise;
                 }
             }
-            None => next.push(e.clone()),
+            None => next.push(e),
         }
     }
     (next != current).then_some(next)
+}
+
+/// Whether two disguised addresses name the same host and port.
+fn same_edge(a: Option<&str>, b: Option<&str>) -> bool {
+    let edge = |u: Option<&str>| u.and_then(crate::kestrel_disguise::parse_url).map(|(h, p, _)| (h, p));
+    edge(a).is_some() && edge(a) == edge(b)
+}
+
+/// Whether the device can use this exit's disguised address (the disguise
+/// carries the stealth link only).
+fn disguise_usable(device: &geph5_misc_rpc::kestrel::KestrelDevice, exit: &KestrelExit) -> bool {
+    exit.disguise.is_some() && device.stealth
 }
 
 /// Takes the exit list an exit reported (it came through our own tunnel, so it
@@ -151,8 +169,22 @@ pub fn learn(ctx: &AnyCtx<Config>, told: &serde_json::Value) {
         exits = debug(next.iter().map(|e| e.city.as_str()).collect::<Vec<_>>()),
         "learnt the owner's exits"
     );
-    *ctx.get(LEARNT).write().unwrap() = next;
-    if current.is_empty() {
+    *ctx.get(LEARNT).write().unwrap() = next.clone();
+    // Always disguised, but on a direct link because no disguised address was
+    // known: now that the exit in use has one, start the sessions over so
+    // they are dialled through it.
+    let device = ctx.init().kestrel_device.as_ref();
+    let upgrade = device.is_some_and(|d| {
+        d.link.as_deref() == Some("disguised")
+            && !ctx.get(DISGUISED).load(Ordering::SeqCst)
+            && active(ctx)
+                .and_then(|i| next.get(i))
+                .is_some_and(|e| disguise_usable(d, e))
+    });
+    if upgrade {
+        tracing::info!("learnt the disguised address: moving onto it");
+        crate::session::close_all_sessions(ctx);
+    } else if current.is_empty() {
         // sessions from before had no exit list: start over on it
         crate::session::close_sessions_without_exit(ctx);
     } else if added {
@@ -215,23 +247,28 @@ async fn dial_link(
     let device = ctx.init().kestrel_device.as_ref().context("not a Kestrel device")?;
     let (pubkey, descriptor, direct) =
         direct_dialer(ctx, &exit.endpoint, &exit.pubkey, &exit.city).await?;
-    // the disguise carries the stealth link only
-    let disguise = exit.disguise.as_deref().filter(|_| device.stealth);
+    let disguise = exit.disguise.as_deref().filter(|_| disguise_usable(device, exit));
     let mode = device.link.as_deref().unwrap_or("auto");
     let Some(url) = disguise.filter(|_| mode != "direct") else {
         if mode == "disguised" {
-            // Always disguised, but no exit has a disguised address yet (a
-            // device set up from a code made before disguises): refusing
-            // would never connect, so it would never learn them from a
-            // report. Go direct until an exit tells it the addresses.
+            // Always disguised, but none of the exits this device may use
+            // (the pinned one, or all) has a disguised address it can use
+            // yet: a device set up from a code made before disguises.
+            // Refusing would never connect, so it would never learn them
+            // from a report. Go direct until an exit tells it the addresses;
+            // `learn` then moves it onto the disguise.
             anyhow::ensure!(
-                !exit_list(ctx).iter().any(|e| e.disguise.is_some()),
+                !candidates(ctx)
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|(_, e)| disguise_usable(device, e)),
                 "the {} exit has no disguised address",
                 exit.city
             );
             tracing::warn!(
                 exit = exit.city.as_str(),
-                "always disguised, but no exit has a disguised address yet: connecting directly"
+                stealth = device.stealth,
+                "always disguised, but no usable disguised address yet: connecting directly"
             );
         }
         let pipe = direct.dial().await.context("could not dial")?;
@@ -353,21 +390,46 @@ mod tests {
     }
 
     #[test]
-    fn a_new_disguised_address_drops_the_old_ones_looked_up() {
+    fn looked_up_addresses_follow_the_edge_not_the_path() {
         let mut chicago = exit("Chicago", 'b');
         chicago.disguise = Some("wss://edge.example.dev/old".into());
         chicago.disguise_addrs = vec!["104.21.25.78:443".into()];
-        // the same address told again keeps what was looked up
-        let same = merged(&[chicago.clone()], &[chicago.clone()]);
-        assert!(same.is_none());
-        let mut told = exit("Chicago", 'b');
-        told.disguise = Some("wss://edge.example.dev/new".into());
-        let next = merged(&[chicago.clone()], &[told]).unwrap();
+        let told = |url: &str| {
+            let mut e = exit("Chicago", 'b');
+            e.disguise = Some(url.into());
+            e
+        };
+        // the same address told again (as an exit's report has it, with no
+        // addresses) changes nothing
+        assert!(merged(&[chicago.clone()], &[told("wss://edge.example.dev/old")]).is_none());
+        // a new secret path on the same edge keeps the addresses
+        let next = merged(&[chicago.clone()], &[told("wss://edge.example.dev/new")]).unwrap();
         assert_eq!(next[0].disguise.as_deref(), Some("wss://edge.example.dev/new"));
+        assert_eq!(next[0].disguise_addrs, ["104.21.25.78:443"]);
+        // a different edge drops them: they were another name's
+        let next = merged(&[chicago.clone()], &[told("wss://other-edge.example.dev/old")]).unwrap();
         assert!(next[0].disguise_addrs.is_empty());
         // an exit that says nothing about its disguise leaves it as it was
-        let quiet = merged(&[chicago.clone()], &[exit("Chicago", 'b')]);
-        assert!(quiet.is_none());
+        assert!(merged(&[chicago.clone()], &[exit("Chicago", 'b')]).is_none());
+    }
+
+    #[test]
+    fn an_exit_never_supplies_looked_up_addresses() {
+        let mut stranger = exit("Paris", 'c');
+        stranger.disguise = Some("wss://edge-par.example.dev/x".into());
+        stranger.disguise_addrs = vec!["192.0.2.9:443".into()];
+        let next = merged(&[exit("Chicago", 'b')], &[stranger]).unwrap();
+        assert_eq!(next[1].disguise.as_deref(), Some("wss://edge-par.example.dev/x"));
+        assert!(next[1].disguise_addrs.is_empty());
+    }
+
+    #[test]
+    fn same_edge_compares_host_and_port() {
+        assert!(same_edge(Some("wss://a.example.dev/x"), Some("wss://a.example.dev/y")));
+        assert!(!same_edge(Some("wss://a.example.dev/x"), Some("wss://a.example.dev:8443/x")));
+        assert!(!same_edge(Some("wss://a.example.dev/x"), Some("wss://b.example.dev/x")));
+        assert!(!same_edge(None, Some("wss://a.example.dev/x")));
+        assert!(!same_edge(None, None));
     }
 
     #[test]
