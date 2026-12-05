@@ -119,10 +119,13 @@ async fn connect_first(
     Err(if tried.is_empty() {
         io::Error::new(io::ErrorKind::NotFound, format!("{host} has no address ({note})"))
     } else {
-        io::Error::new(
-            io::ErrorKind::ConnectionRefused,
-            format!("{host}: no address answered ({note}; {})", errors.join(", ")),
-        )
+        // timed out everywhere, or refused somewhere
+        let kind = if errors.iter().all(|e| e.contains("no answer in")) {
+            io::ErrorKind::TimedOut
+        } else {
+            io::ErrorKind::ConnectionRefused
+        };
+        io::Error::new(kind, format!("{host}: no address answered ({note}; {})", errors.join(", ")))
     })
 }
 

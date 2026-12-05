@@ -50,26 +50,27 @@ final class SettingsTests: XCTestCase {
     }
 
     @MainActor
-    func testAlwaysDisguiseWaitsForADisguisedAddress() throws {
+    func testAlwaysDisguiseStaysVisibleAndReachesTheEngine() throws {
         let model = TunnelModel()
         model.link = "disguised"
         // a device set up from an old code: no exit has a disguised address
         model.exits = twoExits.map { KestrelExit(c: $0.c, e: $0.e, k: $0.k) }
         let key = device(exits: model.exits)
         XCTAssertFalse(model.canDisguise)
+        XCTAssertFalse(model.disguiseUsable)
         XCTAssertTrue(model.showsDisguise, "a setting that is on must stay visible so it can be turned off")
-        XCTAssertFalse(model.config(for: key).contains("\"link\""))
-        // once the exits are known, the setting applies
-        model.exits = twoExits
+        // the engine is told even now: it connects directly until an exit
+        // tells it an address, then moves onto it by itself
         XCTAssertTrue(model.config(for: key).contains(#""link":"disguised""#))
-        // pinned to an exit with no disguised address: direct, even though
-        // the other exit has one (it would never learn its own otherwise)
+        model.exits = twoExits
+        XCTAssertTrue(model.disguiseUsable)
+        // pinned to an exit with no disguised address while the other has one
         model.exits = [twoExits[0], KestrelExit(c: "Frankfurt", e: "192.0.2.2:443", k: key2)]
         model.exitChoice = "Frankfurt"
         XCTAssertFalse(model.disguiseUsable)
-        XCTAssertFalse(model.config(for: key).contains("\"link\""))
+        XCTAssertTrue(model.disguiseDetail.hasPrefix("Frankfurt has no disguised address"))
         model.exitChoice = "Chicago"
-        XCTAssertTrue(model.config(for: key).contains(#""link":"disguised""#))
+        XCTAssertTrue(model.disguiseUsable)
         model.exitChoice = nil
         model.link = nil
         model.exits = twoExits.map { KestrelExit(c: $0.c, e: $0.e, k: $0.k) }

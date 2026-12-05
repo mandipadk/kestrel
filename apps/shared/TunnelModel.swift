@@ -149,7 +149,7 @@ final class TunnelModel: ObservableObject {
             // setup (a second setup would make a second VPN configuration);
             // say so and read again shortly.
             settingsUnreadable = true
-            error = "macOS didn't hand back Kestrel's VPN settings (\(why)). Kestrel will try again in a moment."
+            error = "The system didn't hand back Kestrel's VPN settings (\(why)). Kestrel will try again in a moment."
             scheduleReload()
         }
         if let proto = manager?.protocolConfiguration as? NETunnelProviderProtocol,
@@ -174,10 +174,20 @@ final class TunnelModel: ObservableObject {
     private func scheduleReload() {
         guard reloadTask == nil else { return }
         reloadTask = Task { [weak self] in
-            for _ in 0..<24 {
-                try? await Task.sleep(nanoseconds: 5_000_000_000)
+            // every 5 s for the first two minutes, then every 30 s, until a read works
+            var attempt = 0
+            while true {
+                try? await Task.sleep(nanoseconds: attempt < 24 ? 5_000_000_000 : 30_000_000_000)
+                attempt += 1
                 guard let self, self.settingsUnreadable else { break }
-                if case .manager(let m) = await Self.savedManager() {
+                switch await Self.savedManager() {
+                case .unreadable:
+                    continue
+                case .none:
+                    // read fine, and there is truly nothing: not set up
+                    self.settingsUnreadable = false
+                    self.error = nil
+                case .manager(let m):
                     self.manager = m
                     self.settingsUnreadable = false
                     self.error = nil
@@ -187,8 +197,8 @@ final class TunnelModel: ObservableObject {
                     }
                     self.onDemand = m.isOnDemandEnabled
                     self.refreshStatus()
-                    break
                 }
+                break
             }
             self?.reloadTask = nil
         }
@@ -325,7 +335,10 @@ final class TunnelModel: ObservableObject {
     /// disguise" only goes to the engine once an exit has a disguised address:
     /// without one it could never connect, and so never learn the addresses.
     func config(for key: DeviceKey) -> String {
-        key.clientConfig(exits: exits, choice: exitChoice, link: disguiseUsable ? link : nil)
+        // "Always disguise" goes to the engine even before an address is
+        // known: the engine then connects directly, and moves onto the
+        // disguise by itself as soon as an exit tells it the address
+        key.clientConfig(exits: exits, choice: exitChoice, link: link)
     }
 
     /// Whether the exits this device may use have a disguised address: the
@@ -354,9 +367,16 @@ final class TunnelModel: ObservableObject {
     /// Saves the engine config if it changed and the tunnel is off. A save
     /// makes the system announce a status change, which calls this again: the
     /// comparison must then find nothing to do, or the two feed each other.
-    private func applyConfigIfIdle() async {
-        if let failed = lastFailedSave, Date().timeIntervalSince(failed) < 60 { return }
-        guard !installing, !forgetting, !isOn, !isBusy, let key = device,
+    /// `userAsked`: Connect, which must start what the owner last chose: it
+    /// waits for a save in flight and ignores the backoff after a failed one.
+    private func applyConfigIfIdle(userAsked: Bool = false) async {
+        if userAsked {
+            guard await waitForInstall() else { return }
+        } else {
+            if let failed = lastFailedSave, Date().timeIntervalSince(failed) < 60 { return }
+            guard !installing else { return }
+        }
+        guard !forgetting, !isOn, !isBusy, let key = device,
               let proto = manager?.protocolConfiguration as? NETunnelProviderProtocol,
               let raw = proto.providerConfiguration?["key"] as? String,
               !DeviceKey.sameConfig(proto.providerConfiguration?["config"] as? String, config(for: key))
@@ -407,7 +427,9 @@ final class TunnelModel: ObservableObject {
         // while no disguised address is known): no save, no reconnect
         if DeviceKey.sameConfig(proto.providerConfiguration?["config"] as? String, config(for: key)) { return }
         let wasOn = isOn || isBusy
-        await install(key, raw: raw)
+        // a failed save leaves the tunnel as it is (its error stays shown):
+        // reconnecting would only restart the old settings
+        guard await install(key, raw: raw) else { return }
         if wasOn, let m = manager {
             m.connection.stopVPNTunnel()
             for _ in 0..<40 where m.connection.status != .disconnected {
@@ -478,8 +500,31 @@ final class TunnelModel: ObservableObject {
         }
     }
 
-    func install(_ key: DeviceKey, raw: String) async {
-        while installing { try? await Task.sleep(nanoseconds: 50_000_000) }
+    /// Counts removals: a save that waited while the device was removed must
+    /// not bring it back.
+    private var generation = 0
+
+    /// Waits for a save in flight to finish. False if it is still going after
+    /// 30 s (a system call that never answered) or the wait was cancelled.
+    private func waitForInstall() async -> Bool {
+        let deadline = Date().addingTimeInterval(30)
+        while installing {
+            if Task.isCancelled || Date() > deadline { return false }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        return true
+    }
+
+    /// Saves this device's VPN configuration. True when it was saved.
+    @discardableResult
+    func install(_ key: DeviceKey, raw: String) async -> Bool {
+        let started = generation
+        guard await waitForInstall() else {
+            error = "Kestrel is still saving its VPN settings. Try again in a moment."
+            return false
+        }
+        // removed while this waited: don't bring it back
+        guard started == generation else { return false }
         installing = true
         defer { installing = false }
         if exits.isEmpty, let x = key.x { exits = x }
@@ -503,7 +548,7 @@ final class TunnelModel: ObservableObject {
                 case .unreadable(let why):
                     lastFailedSave = Date()
                     error = "The system did not save the VPN: its settings couldn't be read (\(why))."
-                    return
+                    return false
                 }
             }
             let proto = NETunnelProviderProtocol()
@@ -517,6 +562,9 @@ final class TunnelModel: ObservableObject {
             do {
                 try await m.saveToPreferences()
                 try await m.loadFromPreferences()
+                // removed while this saved: the removal (waiting for this
+                // save) takes the configuration away; don't show it as set up
+                guard started == generation else { return false }
                 manager = m
                 device = key
                 error = nil
@@ -524,21 +572,27 @@ final class TunnelModel: ObservableObject {
                 lastFailedSave = nil
                 observe()
                 refreshStatus()
-                return
+                return true
             } catch let err as NSError where attempt == 0 && Self.isStale(err) {
                 continue
             } catch {
                 // the copy in memory now holds what wasn't saved: read back
                 // what is, so the next comparison sees the truth
                 if saved {
-                    try? await m.loadFromPreferences()
-                    manager = m
+                    if (try? await m.loadFromPreferences()) != nil {
+                        manager = m
+                    } else if case .manager(let fresh) = await Self.savedManager() {
+                        manager = fresh
+                    } else {
+                        manager = nil
+                    }
                 }
                 lastFailedSave = Date()
                 self.error = "The system did not save the VPN: \(error.localizedDescription)"
-                return
+                return false
             }
         }
+        return false
     }
 
     /// NEVPNError.configurationStale, from either of the two domains the system uses.
@@ -556,8 +610,10 @@ final class TunnelModel: ObservableObject {
             return
         }
         // a new exit list or choice waiting for the tunnel to be off; the
-        // save may replace the manager (a stale copy is read again)
-        await applyConfigIfIdle()
+        // save may replace the manager (a stale copy is read again). If it
+        // fails, the tunnel still starts, on the saved settings, and the
+        // error says the change didn't take.
+        await applyConfigIfIdle(userAsked: true)
         guard let m = manager else { return }
         do {
             if !m.isEnabled {
@@ -665,12 +721,18 @@ final class TunnelModel: ObservableObject {
     private var forgetting = false
 
     func forget() async {
-        guard let m = manager else { return }
+        guard manager != nil else { return }
         forgetting = true
         defer { forgetting = false }
+        // a save that started before or waits behind this one must not
+        // bring the device back
+        generation += 1
         // before the first await: a status change during the removal must
         // find no device to save
         device = nil
+        // a save in flight finishes first, so the removal comes after it
+        _ = await waitForInstall()
+        guard let m = manager else { return }
         m.connection.stopVPNTunnel()
         try? await m.removeFromPreferences()
         manager = nil

@@ -26,7 +26,8 @@ cleanup() {
   for p in ${PIDS[@]+"${PIDS[@]}"}; do kill "$p" 2>/dev/null; done
   # clients run as root under sudo, and the silent resolver: stop them by name
   sudo -n pkill -f -- "--config $WORK/" 2>/dev/null
-  [[ -n $BLACKHOLE ]] && sudo -n kill "$BLACKHOLE" 2>/dev/null
+  # by name: sudo doesn't pass on a signal sent from this script's own group
+  [[ -n $BLACKHOLE ]] && sudo -n pkill -f "kestrel-silent-resolver" 2>/dev/null
   wait 2>/dev/null
   rm -rf "$WORK"
 }
@@ -37,6 +38,7 @@ free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",
 # A resolver on 127.0.0.9:53 that takes every query and never answers.
 echo 'nameserver 127.0.0.9' > "$WORK/resolv.conf"
 sudo -n python3 -c '
+# kestrel-silent-resolver
 import socket
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 s.bind(("127.0.0.9", 53))
@@ -53,6 +55,14 @@ while True:
     s.recvfrom(4096)' &
 BLACKHOLE=$!
 sleep 1
+# prove it: inside the same kind of namespace a lookup must hang (timeout's
+# 124), not fail at once (a resolver that isn't there, or nsswitch going
+# around /etc/resolv.conf, would make case 3 prove nothing)
+EDGE=$(python3 -c 'import json; from urllib.parse import urlsplit; print(next(urlsplit(e["disguise"]).hostname for e in json.load(open("/var/lib/kestrel/exits.json")) if e.get("disguise")))')
+sudo -n unshare --mount bash -c "mount --bind '$WORK/resolv.conf' /etc/resolv.conf && timeout 4 getent hosts '$EDGE'" > /dev/null 2>&1
+rc=$?
+[[ $rc == 124 ]] || { echo "the silent resolver doesn't make lookups hang (getent exit $rc): can't test case 3"; exit 1; }
+echo "silent resolver: lookups of $EDGE hang, as inside the Apple tunnel"
 
 # config <city> <case> <port>: the probe device, always disguised
 config() {
@@ -140,7 +150,9 @@ expect() {
   fi
   if [[ -n ${4:-} ]]; then
     if ! sed -E 's/\x1b\[[0-9;]*m//g' "$4" | grep -qE "$5"; then
-      echo "  FAIL $1: $2, but the log doesn't say /$5/"; FAIL=1; return
+      echo "  FAIL $1: $2, but the log doesn't say /$5/; its last lines:"
+      sed -E 's/\x1b\[[0-9;]*m//g' "$4" | grep -iE "warn|error|fail" | tail -4 | cut -c1-300 | sed 's/^/      /'
+      FAIL=1; return
     fi
     why=" (log: /$5/)"
   fi
@@ -164,7 +176,7 @@ for city in $CITIES; do
     expect "control: old client, no disguised address known" "$(run old "$CONTROL" "$city" no-disguise)" "fail" \
       "$C-no-disguise.log" "has no disguised address"
     expect "control: old client, every lookup hangs" "$(run old "$CONTROL" "$city" unresolvable)" "fail" \
-      "$C-unresolvable.log" "did not answer in time|failed to lookup|lookup"
+      "$C-unresolvable.log" "did not answer in time"
   fi
 done
 [[ $FAIL == 0 ]] && echo "always-disguised test: all passed" || { echo "always-disguised test: FAILED"; exit 1; }
