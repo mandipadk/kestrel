@@ -496,9 +496,13 @@ mod tests {
 /// ed25519 public key (hex). Kestrel calls it for each of the owner's exits.
 /// Kestrel: the stealth link to an exit, carried inside its disguised address
 /// (a WebSocket over HTTPS, see `kestrel_disguise`).
-pub(crate) fn disguised_dialer(url: &str, pubkey: &VerifyingKey) -> DynDialer {
+pub(crate) fn disguised_dialer(url: &str, addrs: &[String], pubkey: &VerifyingKey) -> DynDialer {
     SosistabDialer {
-        inner: crate::kestrel_disguise::DisguiseDialer { url: url.to_string() }.dynamic(),
+        inner: crate::kestrel_disguise::DisguiseDialer {
+            url: url.to_string(),
+            addrs: addrs.iter().filter_map(|a| a.parse().ok()).collect(),
+        }
+        .dynamic(),
         cookie: Cookie::new(&geph5_misc_rpc::kestrel::stealth_cookie(pubkey.as_bytes())),
     }
     .dynamic()

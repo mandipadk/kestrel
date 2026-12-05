@@ -284,13 +284,13 @@ struct SettingsSheet: View {
                         .padding(.bottom, 8)
                 }
 
-                if model.canDisguise {
+                if model.showsDisguise {
                     Divider().overlay(Ink.line)
                     Toggle(isOn: Binding(get: { model.link == "disguised" },
                                          set: { v in Task { await model.setLink(v ? "disguised" : nil) } })) {
                         VStack(alignment: .leading, spacing: 4) {
                             Text("Always disguise").font(.geist(16, .medium))
-                            Text("Kestrel switches to looking like ordinary web traffic by itself when a network blocks it. Turn this on to use it from the start.")
+                            Text(model.disguiseDetail)
                                 .font(.geist(14)).foregroundStyle(Ink.muted)
                         }
                     }

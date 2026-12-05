@@ -13,7 +13,7 @@ struct KestrelExit: Codable, Equatable, Hashable {
 
 /// A device identity as carried by the setup QR code on the Kestrel page:
 /// `kestrel1:` + base64url(JSON {n: name, s: secret, e: endpoint, k: exit key,
-/// x: [all exits], optional}).
+/// x: [all exits, each with its disguised address `d` if it has one], optional}).
 struct DeviceKey: Codable, Equatable {
     let n: String
     let s: String
@@ -60,7 +60,9 @@ struct DeviceKey: Codable, Equatable {
                   let xp = xe.split(separator: ":").last, Int(xp) != nil, isHex64(item["k"]) else {
                 return .failure(.missing("exit list"))
             }
-            exits.append(KestrelExit(c: c, e: xe, k: item["k"] as! String))
+            // a disguised address that isn't wss:// is ignored, not an error
+            let d = (item["d"] as? String).flatMap { $0.hasPrefix("wss://") ? $0 : nil }
+            exits.append(KestrelExit(c: c, e: xe, k: item["k"] as! String, d: d))
         }
         return .success(DeviceKey(n: name, s: fields["s"] as! String, e: e, k: fields["k"] as! String,
                                   x: exits.isEmpty ? nil : exits))
@@ -96,8 +98,20 @@ struct DeviceKey: Codable, Equatable {
             // vpn_mtu: the engine's packets must fit the tunnel's MTU (1450, PacketTunnelProvider)
             "kestrel_device": device,
         ]
-        let data = try! JSONSerialization.data(withJSONObject: cfg)
+        // sorted keys: the same settings always give the same text, so the
+        // app can tell when the saved VPN configuration is out of date
+        let data = try! JSONSerialization.data(withJSONObject: cfg, options: [.sortedKeys])
         return String(data: data, encoding: .utf8)!
+    }
+
+    /// Whether two engine configs say the same thing, whatever the order of
+    /// their keys (configs saved by builds before sorted keys).
+    static func sameConfig(_ a: String?, _ b: String?) -> Bool {
+        guard let a, let b else { return a == b }
+        if a == b { return true }
+        let parse = { (s: String) in try? JSONSerialization.jsonObject(with: Data(s.utf8)) as? NSDictionary }
+        guard let x = parse(a), let y = parse(b) else { return false }
+        return x.isEqual(y)
     }
 }
 

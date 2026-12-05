@@ -11,8 +11,70 @@ enum Engine {
         }
         try FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
         cfg["cache"] = cacheDirectory.appendingPathComponent("engine.db").path
-        let data = try JSONSerialization.data(withJSONObject: cfg)
+        // Look the disguised addresses up now, while the system's resolver
+        // still answers: once the tunnel's settings apply, every lookup goes
+        // into the tunnel, which can't answer until the link they are for is up.
+        if var device = cfg["kestrel_device"] as? [String: Any], let exits = device["exits"] as? [[String: Any]] {
+            device["exits"] = exits.map { exit -> [String: Any] in
+                guard let url = exit["disguise"] as? String, let target = hostAndPort(url) else { return exit }
+                let addrs = lookup(target.0, port: target.1)
+                guard !addrs.isEmpty else { return exit }
+                var exit = exit
+                exit["disguise_addrs"] = addrs
+                return exit
+            }
+            cfg["kestrel_device"] = device
+        }
+        let data = try JSONSerialization.data(withJSONObject: cfg, options: [.sortedKeys])
         return String(decoding: data, as: UTF8.self)
+    }
+
+    /// The host and port of a `wss://` address.
+    static func hostAndPort(_ url: String) -> (String, Int)? {
+        guard let u = URLComponents(string: url), u.scheme == "wss", let host = u.host, !host.isEmpty else { return nil }
+        return (host, u.port ?? 443)
+    }
+
+    /// The host's addresses as "ip:port" ("[ip]:port" for IPv6, IPv4 first)
+    /// from the system resolver, or none if it doesn't answer within `timeout`.
+    static func lookup(_ host: String, port: Int, timeout: TimeInterval = 3) -> [String] {
+        let lock = NSLock()
+        var result: [String] = []
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            var hints = addrinfo()
+            hints.ai_family = AF_UNSPEC
+            hints.ai_socktype = SOCK_STREAM
+            var list: UnsafeMutablePointer<addrinfo>?
+            var v4: [String] = []
+            var v6: [String] = []
+            if getaddrinfo(host, String(port), &hints, &list) == 0 {
+                var next = list
+                while let ai = next {
+                    var name = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                    if getnameinfo(ai.pointee.ai_addr, ai.pointee.ai_addrlen, &name, socklen_t(name.count), nil, 0, NI_NUMERICHOST) == 0 {
+                        let ip = String(cString: name)
+                        if ai.pointee.ai_family == AF_INET6 {
+                            let entry = "[\(ip)]:\(port)"
+                            if !ip.contains("%"), !v6.contains(entry) { v6.append(entry) }
+                        } else {
+                            let entry = "\(ip):\(port)"
+                            if !v4.contains(entry) { v4.append(entry) }
+                        }
+                    }
+                    next = ai.pointee.ai_next
+                }
+                freeaddrinfo(list)
+            }
+            lock.lock()
+            result = v4 + v6
+            lock.unlock()
+            done.signal()
+        }
+        _ = done.wait(timeout: .now() + timeout)
+        lock.lock()
+        defer { lock.unlock() }
+        return result
     }
 
     static func defaultCacheDirectory() -> URL {

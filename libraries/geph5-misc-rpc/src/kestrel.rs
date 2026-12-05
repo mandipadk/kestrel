@@ -63,6 +63,12 @@ pub struct KestrelExit {
     /// that block the exit's own address or random-looking traffic.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disguise: Option<String>,
+    /// The disguised address's IPs ("ip:port"), looked up by the Apple tunnel
+    /// before it took over the system's name lookups. Inside the tunnel a
+    /// lookup waits for the very link it would open, so the engine falls back
+    /// to these. Set by devices only; exits never send it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disguise_addrs: Vec<String>,
 }
 
 impl KestrelDevice {

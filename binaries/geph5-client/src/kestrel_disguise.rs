@@ -8,7 +8,7 @@
 //! The WebSocket sends a ping every 20 seconds: Cloudflare closes WebSockets
 //! that stay quiet for 100.
 
-use std::{io, sync::Arc, time::Duration};
+use std::{io, net::SocketAddr, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
@@ -23,10 +23,31 @@ impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> Duplex for 
 const PING_EVERY: Duration = Duration::from_secs(20);
 /// Bytes buffered between the engine and the WebSocket in each direction.
 const BUFFER: usize = 256 * 1024;
+/// How long a name lookup may take before the addresses looked up earlier
+/// are used instead. Inside the Apple tunnel a lookup goes through the tunnel
+/// it is trying to open, so it never answers until the link is up.
+const LOOKUP: Duration = Duration::from_secs(3);
+/// How long one address may take to accept the TCP connection.
+const CONNECT: Duration = Duration::from_secs(5);
 
 /// Dials `wss://host[:port]/path` (or `ws://127.0.0.1:port/path`, for tests).
 pub struct DisguiseDialer {
     pub url: String,
+    /// The host's addresses as looked up before the tunnel took over lookups
+    /// (empty if there are none): used when this lookup fails or hangs.
+    pub addrs: Vec<SocketAddr>,
+}
+
+/// The addresses to try, in order: what the lookup found, then the ones
+/// looked up earlier (the TLS name is the same, so either reaches the edge).
+fn addresses(looked_up: Option<Vec<SocketAddr>>, earlier: &[SocketAddr]) -> Vec<SocketAddr> {
+    let mut out = looked_up.unwrap_or_default();
+    for a in earlier {
+        if !out.contains(a) {
+            out.push(*a);
+        }
+    }
+    out
 }
 
 /// Splits a `wss://` URL into its host, port and path, or None if it is
@@ -79,11 +100,35 @@ impl Dialer for DisguiseDialer {
     async fn dial(&self) -> io::Result<DisguisePipe> {
         let bad = |e: String| io::Error::new(io::ErrorKind::InvalidInput, e);
         let (host, port, _) = parse_url(&self.url).ok_or_else(|| bad("not a wss:// address".into()))?;
-        let addr = tokio::net::lookup_host((host.as_str(), port))
-            .await?
-            .next()
-            .ok_or_else(|| bad(format!("{host} has no address")))?;
-        let tcp = tokio::net::TcpStream::connect(addr).await?;
+        let looked_up = match tokio::time::timeout(LOOKUP, tokio::net::lookup_host((host.as_str(), port))).await {
+            Ok(Ok(found)) => Some(found.collect::<Vec<_>>()),
+            Ok(Err(err)) => {
+                tracing::debug!(host = host.as_str(), err = debug(err), "could not look up the disguised address");
+                None
+            }
+            Err(_) => {
+                tracing::debug!(host = host.as_str(), "looking up the disguised address took too long");
+                None
+            }
+        };
+        let candidates = addresses(looked_up, &self.addrs);
+        if candidates.is_empty() {
+            return Err(bad(format!("{host} has no address")));
+        }
+        let mut last = None;
+        let mut connected = None;
+        for addr in candidates {
+            match tokio::time::timeout(CONNECT, tokio::net::TcpStream::connect(addr)).await {
+                Ok(Ok(tcp)) => {
+                    connected = Some((tcp, addr));
+                    break;
+                }
+                Ok(Err(err)) => last = Some(err),
+                Err(_) => last = Some(io::Error::new(io::ErrorKind::TimedOut, format!("{addr} did not answer"))),
+            }
+        }
+        let (tcp, addr) = connected
+            .ok_or_else(|| last.unwrap_or_else(|| bad(format!("{host} has no address"))))?;
         tcp.set_nodelay(true)?;
         let stream: Box<dyn Duplex> = if self.url.starts_with("wss://") {
             let name = ServerName::try_from(host.clone()).map_err(|e| bad(e.to_string()))?;
@@ -211,6 +256,52 @@ impl Pipe for DisguisePipe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn addresses_looked_up_earlier_stand_in_for_a_lookup_that_fails() {
+        let a: SocketAddr = "104.21.25.78:443".parse().unwrap();
+        let b: SocketAddr = "172.67.223.249:443".parse().unwrap();
+        // the lookup inside the tunnel hung or failed: the earlier ones
+        assert_eq!(addresses(None, &[a, b]), [a, b]);
+        // it worked: its answer first, then the earlier ones not already there
+        assert_eq!(addresses(Some(vec![b]), &[a, b]), [b, a]);
+        // nothing anywhere
+        assert!(addresses(None, &[]).is_empty());
+        assert!(addresses(Some(vec![]), &[]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_dial_reaches_the_edge_and_a_name_with_no_address_is_an_error() {
+        // the edge here is a plain WebSocket on loopback that echoes
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            while let Some(Ok(msg)) = ws.next().await {
+                if msg.is_binary() && ws.send(msg).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let dialer = DisguiseDialer {
+            url: format!("ws://127.0.0.1:{port}/k/test"),
+            addrs: vec![],
+        };
+        // loopback needs no lookup: proves the echo edge works
+        let mut pipe = dialer.dial().await.unwrap();
+        pipe.write_all(b"hello").await.unwrap();
+        let mut back = [0u8; 5];
+        pipe.read_exact(&mut back).await.unwrap();
+        assert_eq!(&back, b"hello");
+        // and a dialer with nothing to try says so instead of hanging
+        let nowhere = DisguiseDialer {
+            url: "wss://kestrel-test.invalid/k".into(),
+            addrs: vec![],
+        };
+        let err = nowhere.dial().await.err().expect("no address to dial");
+        assert!(err.to_string().contains("kestrel-test.invalid"), "{err}");
+    }
 
     #[test]
     fn only_wss_addresses_with_plain_hosts_and_paths() {

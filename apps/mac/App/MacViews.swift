@@ -469,12 +469,12 @@ struct GeneralSettings: View {
                     .pickerStyle(.menu)
                 }
             }
-            if model.canDisguise {
+            if model.showsDisguise {
                 Section {
                     Toggle(isOn: Binding(get: { model.link == "disguised" },
                                          set: { v in Task { await model.setLink(v ? "disguised" : nil) } })) {
                         Text("Always disguise")
-                        Text("Kestrel switches to looking like ordinary web traffic by itself when a network blocks it. Turn this on to use it from the start.")
+                        Text(model.disguiseDetail)
                     }
                 }
             }
@@ -506,7 +506,7 @@ struct GeneralSettings: View {
         }
         .formStyle(.grouped)
         .scrollDisabled(true)
-        .frame(height: 372 + (model.exits.count > 1 ? 80 : 0) + (model.canDisguise ? 76 : 0))
+        .frame(height: 372 + (model.exits.count > 1 ? 80 : 0) + (model.showsDisguise ? 76 : 0))
     }
 
     private var shieldState: String {

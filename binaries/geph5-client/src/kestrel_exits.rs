@@ -120,8 +120,10 @@ fn merged(current: &[KestrelExit], told: &[KestrelExit]) -> Option<Vec<KestrelEx
     for e in told.iter().filter(|e| well_formed(e)) {
         match next.iter_mut().find(|c| c.pubkey.eq_ignore_ascii_case(&e.pubkey)) {
             Some(known) => {
-                if e.disguise.is_some() {
+                if e.disguise.is_some() && known.disguise != e.disguise {
+                    // the addresses looked up for the old name no longer apply
                     known.disguise.clone_from(&e.disguise);
+                    known.disguise_addrs.clear();
                 }
             }
             None => next.push(e.clone()),
@@ -217,11 +219,25 @@ async fn dial_link(
     let disguise = exit.disguise.as_deref().filter(|_| device.stealth);
     let mode = device.link.as_deref().unwrap_or("auto");
     let Some(url) = disguise.filter(|_| mode != "direct") else {
-        anyhow::ensure!(mode != "disguised", "the {} exit has no disguised address", exit.city);
+        if mode == "disguised" {
+            // Always disguised, but no exit has a disguised address yet (a
+            // device set up from a code made before disguises): refusing
+            // would never connect, so it would never learn them from a
+            // report. Go direct until an exit tells it the addresses.
+            anyhow::ensure!(
+                !exit_list(ctx).iter().any(|e| e.disguise.is_some()),
+                "the {} exit has no disguised address",
+                exit.city
+            );
+            tracing::warn!(
+                exit = exit.city.as_str(),
+                "always disguised, but no exit has a disguised address yet: connecting directly"
+            );
+        }
         let pipe = direct.dial().await.context("could not dial")?;
         return Ok((pubkey, descriptor, pipe, false));
     };
-    let disguised = disguised_dialer(url, &pubkey);
+    let disguised = disguised_dialer(url, &exit.disguise_addrs, &pubkey);
     if mode == "disguised" {
         let pipe = disguised.dial().await.context("could not dial the disguised address")?;
         return Ok((pubkey, descriptor, pipe, true));
@@ -332,7 +348,26 @@ mod tests {
             pubkey: key.to_string().repeat(64),
             city: city.into(),
             disguise: None,
+            disguise_addrs: vec![],
         }
+    }
+
+    #[test]
+    fn a_new_disguised_address_drops_the_old_ones_looked_up() {
+        let mut chicago = exit("Chicago", 'b');
+        chicago.disguise = Some("wss://edge.example.dev/old".into());
+        chicago.disguise_addrs = vec!["104.21.25.78:443".into()];
+        // the same address told again keeps what was looked up
+        let same = merged(&[chicago.clone()], &[chicago.clone()]);
+        assert!(same.is_none());
+        let mut told = exit("Chicago", 'b');
+        told.disguise = Some("wss://edge.example.dev/new".into());
+        let next = merged(&[chicago.clone()], &[told]).unwrap();
+        assert_eq!(next[0].disguise.as_deref(), Some("wss://edge.example.dev/new"));
+        assert!(next[0].disguise_addrs.is_empty());
+        // an exit that says nothing about its disguise leaves it as it was
+        let quiet = merged(&[chicago.clone()], &[exit("Chicago", 'b')]);
+        assert!(quiet.is_none());
     }
 
     #[test]
