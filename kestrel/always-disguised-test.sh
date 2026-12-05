@@ -149,7 +149,9 @@ expect() {
     echo "  FAIL $1: got '$2', want '$3'"; FAIL=1; return
   fi
   if [[ -n ${4:-} ]]; then
-    if ! sed -E 's/\x1b\[[0-9;]*m//g' "$4" | grep -qE "$5"; then
+    # grep reads it all (no -q): under pipefail, -q stopping early makes sed
+    # die of SIGPIPE on a long log, which reads as "no match"
+    if ! sed -E 's/\x1b\[[0-9;]*m//g' "$4" | grep -E "$5" > /dev/null; then
       echo "  FAIL $1: $2, but the log doesn't say /$5/; its last lines:"
       sed -E 's/\x1b\[[0-9;]*m//g' "$4" | grep -iE "warn|error|fail" | tail -4 | cut -c1-300 | sed 's/^/      /'
       FAIL=1; return

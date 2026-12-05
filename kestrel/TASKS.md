@@ -159,3 +159,11 @@ Found on the live exits: Chicago has never carried an owner device (learnt exit 
 - [ ] Owner: Kestrel menu bar panel > Remove Old Client (Mac 1.4+ shows it while the old LaunchAgent, ~/.kestrel or its proxies remain). Alerts stop once it is gone
 - [x] Disguised link checked live 2026-11-03: disguise-test.sh 10/10 on Frankfurt (blocked address -> disguised in 5 s, 31 Mbit/s) and Chicago (4 s, 27 Mbit/s); stranger key refused, edges 404 off path; no test client left
 - [x] Chicago ~/code/kestrel was a stale clone (Oct 18, untracked kestrel/edge/node_modules); now on branch kestrel-current tracking frankfurt/kestrel (edge tracked, node_modules ignored). Old state kept on its branch kestrel
+
+## 2026-12-05: Mac stuck after "Always disguise", saves failing, key asked again
+- [x] Old command-line client removed from the owner's Mac (its LaunchAgent and ~/.kestrel, moved to the Trash): it was still starting at every login with the revoked key
+- [x] Cause 1, Always disguise deadlock: the Mac had link=disguised but no disguised address (setup codes didn't carry them, re-adding the key wiped the learnt ones, and the setting was hidden while unknown), so the engine refused every exit and never connected to learn them. Engine now connects directly until it learns one and then moves onto it; codes carry each exit's `d`; the setting stays visible while on
+- [x] Cause 2, inside the Apple tunnel the edge's name lookup goes through the tunnel being opened and hangs: the tunnel looks the names up before its settings apply (`disguise_addrs`) and the engine dials those at once, staggered, alongside its own lookup
+- [x] Cause 3, the Mac saved its VPN configuration 1,000-1,500 times a day (unsorted JSON compared as text); some saves failed "configuration is stale" / "permission denied". Sorted keys, compare by meaning, a stale save reads again once, an unreadable configuration is never taken for "not set up" (no second setup, no second VPN configuration)
+- [x] Page: setup codes include each exit's disguised address
+- [x] Tests: engine 49/49; Apple CI (Mac 12, iPhone 11, signed and notarized) on robust-mac; kestrel/always-disguised-test.sh live on both exits (new client: 4/4 per exit; old client fails for the stated reasons); three independent reviews, each finding fixed
