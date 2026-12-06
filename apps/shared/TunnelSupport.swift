@@ -21,11 +21,27 @@ struct TunnelHealth: Equatable {
         self.downSince = downSince
     }
 
+    /// When the tunnel last asked the engine to dial again (after a wake or
+    /// a network change), and whether the engine could.
+    var resetAt: Date?
+    var resetAccepted: Bool?
+
     init?(reply: [String: Any]) {
         guard let state = reply["state"] as? String else { return nil }
         connected = state == "Connected"
         reason = (reply["reason"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         downSince = (reply["down_since"] as? NSNumber).map { Date(timeIntervalSince1970: $0.doubleValue) }
+        resetAt = (reply["reset_at"] as? NSNumber).map { Date(timeIntervalSince1970: $0.doubleValue) }
+        resetAccepted = reply["reset_accepted"] as? Bool
+    }
+
+    /// The tunnel asked the engine to dial again after a wake or a network
+    /// change, the engine couldn't (it has no such method yet), and still no
+    /// exit answers: the app restarts the tunnel instead.
+    func needsRestartAfterReset(now: Date = Date()) -> Bool {
+        guard !connected, resetAccepted == false, let resetAt else { return false }
+        let since = now.timeIntervalSince(resetAt)
+        return since >= 8 && since < 120
     }
 
     /// No exit has answered for long enough to say so (brief gaps while the
@@ -96,7 +112,7 @@ struct PlainError: Equatable {
             case .configurationStale:
                 return ("Kestrel's VPN settings changed while they were being saved.", .tryAgain)
             case .configurationReadWriteFailed:
-                return ("The system couldn't read or save Kestrel's VPN settings.", .tryAgain)
+                return ("The system's VPN service didn't answer.", .tryAgain)
             case .configurationUnknown:
                 return ("The system couldn't connect Kestrel.", .tryAgain)
             @unknown default:
@@ -167,6 +183,24 @@ enum OnDemand {
         (rules ?? []).contains { $0 is NEOnDemandRuleIgnore }
     }
 
+    /// Connect automatically's state from what the system holds:
+    /// `systemEnabled` nil when there is no configuration. On in the system
+    /// (perhaps switched on in its VPN settings) ends a pause; a pause kept
+    /// from before means it is on, just paused.
+    static func state(systemEnabled: Bool?, pausedUntil: Date?) -> (on: Bool, pausedUntil: Date?) {
+        guard let systemEnabled else { return (false, nil) }
+        if systemEnabled { return (true, nil) }
+        return (pausedUntil != nil, pausedUntil)
+    }
+
+    /// Whether this device is on one of the trusted Wi-Fi networks: nil when
+    /// the system won't name the Wi-Fi (and some are trusted).
+    static func onTrusted(_ current: String?, trusted: [String]) -> Bool? {
+        guard !trusted.isEmpty else { return false }
+        guard let current else { return nil }
+        return trusted.contains(current)
+    }
+
     /// "until you connect again": a pause with no end time.
     static let untilConnect = Date.distantFuture
 
@@ -183,7 +217,12 @@ enum OnDemand {
     /// The panel's words for a pause that ends at `until`.
     static func pauseDetail(until: Date, now: Date = Date()) -> String {
         if until == untilConnect { return "Kestrel stays off until you connect again." }
+        #if os(iOS)
+        // iOS wakes the app for it when it sees fit, not to the minute
+        return "Connect automatically comes back after \(time(until, now: now)), or when you open Kestrel."
+        #else
         return "Connect automatically comes back at \(time(until, now: now))."
+        #endif
     }
 }
 

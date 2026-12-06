@@ -85,6 +85,42 @@ final class RecoveryTests: XCTestCase {
         XCTAssertTrue(none[0] is NEOnDemandRuleConnect)
     }
 
+    func testWhatTheSystemHoldsDecidesConnectAutomatically() {
+        let later = Date().addingTimeInterval(900)
+        // a pause turns the system's switch off: on, just paused
+        XCTAssertTrue(OnDemand.state(systemEnabled: false, pausedUntil: later) == (true, later))
+        XCTAssertTrue(OnDemand.state(systemEnabled: false, pausedUntil: nil) == (false, nil))
+        // switched on in the system's VPN settings: the pause is over
+        XCTAssertTrue(OnDemand.state(systemEnabled: true, pausedUntil: later) == (true, nil))
+        // no configuration at all
+        XCTAssertTrue(OnDemand.state(systemEnabled: nil, pausedUntil: later) == (false, nil))
+    }
+
+    func testTrustedWiFiIsKnownOnlyWhenTheSystemNamesIt() {
+        XCTAssertEqual(OnDemand.onTrusted("Home", trusted: ["Home", "Studio"]), true)
+        XCTAssertEqual(OnDemand.onTrusted("Cafe", trusted: ["Home"]), false)
+        XCTAssertNil(OnDemand.onTrusted(nil, trusted: ["Home"]), "the Wi-Fi's name is unknown")
+        XCTAssertEqual(OnDemand.onTrusted(nil, trusted: []), false, "nothing is trusted")
+    }
+
+    func testATunnelWhoseEngineCantRedialIsRestartedAfterANetworkChange() {
+        let changed = Date()
+        var health = TunnelHealth(connected: false, downSince: changed)
+        health.resetAt = changed
+        health.resetAccepted = false
+        XCTAssertFalse(health.needsRestartAfterReset(now: changed.addingTimeInterval(3)), "give the engine a moment")
+        XCTAssertTrue(health.needsRestartAfterReset(now: changed.addingTimeInterval(10)))
+        XCTAssertFalse(health.needsRestartAfterReset(now: changed.addingTimeInterval(600)), "a change long ago is not the cause")
+        health.resetAccepted = true
+        XCTAssertFalse(health.needsRestartAfterReset(now: changed.addingTimeInterval(10)), "the engine redials by itself")
+        health.resetAccepted = false
+        health.connected = true
+        XCTAssertFalse(health.needsRestartAfterReset(now: changed.addingTimeInterval(10)))
+        let reply: [String: Any] = ["state": "Connecting", "down_since": changed.timeIntervalSince1970,
+                                    "reset_at": changed.timeIntervalSince1970, "reset_accepted": false]
+        XCTAssertEqual(TunnelHealth(reply: reply)?.needsRestartAfterReset(now: changed.addingTimeInterval(10)), true)
+    }
+
     @MainActor
     func testAPauseComesBackByItselfAndIsKeptAcrossLaunches() async throws {
         let defaults = UserDefaults.standard

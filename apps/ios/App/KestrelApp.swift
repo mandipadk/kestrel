@@ -3,7 +3,7 @@ import SwiftUI
 
 @main
 struct KestrelApp: App {
-    @StateObject private var model = TunnelModel()
+    @StateObject private var model = TunnelModel.shared
     @Environment(\.scenePhase) private var phase
 
     var body: some Scene {
@@ -15,7 +15,7 @@ struct KestrelApp: App {
                     if let sample = TunnelModel.launchSample {
                         model.applySample(sample)
                     } else {
-                        await model.load()
+                        await model.loadIfNeeded()
                     }
                 }
                 // a kestrel1: link opened from the Kestrel page sets this iPhone up
@@ -61,8 +61,8 @@ struct KestrelApp: App {
     /// iOS woke the app after a pause's end: Connect automatically comes back.
     @MainActor
     static func resumeInBackground() async {
-        let model = TunnelModel()
-        await model.load()
+        let model = TunnelModel.shared
+        await model.loadIfNeeded()
         await model.resumeIfPauseOver()
     }
 }

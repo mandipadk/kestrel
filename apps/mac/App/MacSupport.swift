@@ -24,11 +24,22 @@ extension TunnelModel {
     /// an update relaunched the app), bring it back.
     func reconnectAfterExtensionUpdate(wasUp: Bool) async {
         guard wasUp, TunnelExtension.shared.state == .ready else { return }
-        // macOS stops the old extension a moment after it reports the new one in place
-        try? await Task.sleep(nanoseconds: 2_000_000_000)
-        if tunnelActive { return }
-        NSLog("Kestrel: the tunnel went off when its extension was updated; connecting again")
-        await ensureUp()
+        // macOS stops the old extension some time after it reports the new
+        // one in place: watch for half a minute and act on the first drop
+        let watching = Date()
+        var off = 0
+        for _ in 0..<60 {
+            // turned off on purpose meanwhile: leave it off
+            if let stopped = ownerStoppedAt, stopped >= watching { return }
+            off = tunnelActive ? 0 : off + 1
+            // off for a second, not just between two states
+            if off >= 2 {
+                NSLog("Kestrel: the tunnel went off when its extension was updated; connecting again")
+                await ensureUp()
+                return
+            }
+            try? await Task.sleep(nanoseconds: 500_000_000)
+        }
     }
 }
 

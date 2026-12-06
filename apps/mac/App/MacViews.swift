@@ -122,6 +122,7 @@ struct MenuBarPanel: View {
 
     private var summary: String {
         if model.device == nil { return "Not set up on this Mac yet" }
+        if model.notReachingExit { return "Not reaching any exit" }
         if model.isOn { return "Connected through \(model.exitName)" }
         if model.isBusy { return "\(model.statusWord)…" }
         return "Off. Traffic goes the usual way"
@@ -334,7 +335,7 @@ struct NotReachingNotice: View {
     let scanNewCode: () -> Void
 
     var body: some View {
-        Notice(symbol: "exclamationmark.triangle", title: "Not reaching any exit",
+        Notice(symbol: "exclamationmark.triangle", title: "Kestrel keeps trying",
                detail: model.troubleReason, actions: actions)
     }
 

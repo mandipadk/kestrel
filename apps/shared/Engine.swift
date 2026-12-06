@@ -133,20 +133,23 @@ enum Engine {
 
     /// Calls one of the engine's control methods (conn_info, recent_logs, ...).
     /// Blocks until the engine answers.
-    static func rpc(_ method: String, _ params: [Any] = []) -> Any? {
+    /// `readOnly`: the call changes nothing, so it may run again with a
+    /// bigger buffer when the answer doesn't fit. Others get one larger
+    /// buffer and run once.
+    static func rpc(_ method: String, _ params: [Any] = [], readOnly: Bool = true) -> Any? {
         guard let paramData = try? JSONSerialization.data(withJSONObject: params) else { return nil }
         let req = #"{"jsonrpc":"2.0","method":"\#(method)","params":\#(String(decoding: paramData, as: UTF8.self)),"id":1}"#
         // Most answers are a few kB: start small (the iPhone's tunnel has
         // little memory to spare) and only grow for one that doesn't fit
         // (the engine answers -3 then).
-        var size = rpcBufferStart
+        var size = readOnly ? rpcBufferStart : rpcBufferOnce
         var data = Data()
         while true {
             var buffer = [CChar](repeating: 0, count: size)
             let n = req.withCString { reqPtr in
                 buffer.withUnsafeMutableBufferPointer { daemon_rpc(reqPtr, $0.baseAddress, Int32($0.count)) }
             }
-            if n == -3, size < rpcBufferMax {
+            if n == -3, readOnly, size < rpcBufferMax {
                 size *= 4
                 continue
             }
@@ -164,6 +167,7 @@ enum Engine {
     }
 
     static let rpcBufferStart = 16 << 10
+    static let rpcBufferOnce = 256 << 10
     static let rpcBufferMax = 4 << 20
 
     /// "Connected", "Connecting" or "Disconnected", as the engine sees it
@@ -190,7 +194,7 @@ enum Engine {
     /// when the engine doesn't know the method (or isn't running).
     @discardableResult
     static func networkChanged(reason: String, disguiseAddrs: [String: [String]]) -> Bool {
-        switch rpc(networkChangedMethod, [["reason": reason, "disguise_addrs": disguiseAddrs]]) {
+        switch rpc(networkChangedMethod, [["reason": reason, "disguise_addrs": disguiseAddrs]], readOnly: false) {
         case nil, is EngineError: return false
         default: return true
         }
@@ -203,7 +207,7 @@ enum Engine {
     /// Asks the exit about this device, through the tunnel: "status",
     /// "shield-pause" or "shield-resume". Answers the exit's JSON report.
     static func exitReport(_ request: String) -> Result<[String: Any], EngineError> {
-        switch rpc("kestrel_exit", [request]) {
+        switch rpc("kestrel_exit", [request], readOnly: request == "status") {
         case let report as [String: Any]: return .success(report)
         case let err as EngineError: return .failure(err)
         default: return .failure(EngineError("The engine gave no answer."))

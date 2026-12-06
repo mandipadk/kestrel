@@ -99,6 +99,7 @@ extension TunnelModel {
     var dotState: DotState { isOn ? .live : isBusy ? .busy : .off }
 
     var statusWord: String {
+        if notReachingExit { return "Not reaching any exit" }
         switch status {
         case .connected: return "Connected"
         case .connecting: return "Connecting"
@@ -109,7 +110,7 @@ extension TunnelModel {
     }
 
     var statusLine: String {
-        if notReachingExit { return "Kestrel keeps trying in the background." }
+        if notReachingExit { return "Nothing gets through until an exit answers." }
         if let since = connectedSince, isOn {
             return "Private since \(since.formatted(date: .omitted, time: .shortened))."
         }

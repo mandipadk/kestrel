@@ -103,7 +103,7 @@ struct HomeView: View {
                         .padding(.top, 8)
 
                     if model.notReachingExit {
-                        HomeCard(title: "Not reaching any exit", detail: model.troubleReason, actions: troubleActions)
+                        HomeCard(title: "Kestrel keeps trying", detail: model.troubleReason, actions: troubleActions)
                             .padding(.top, 24)
                             .transition(.opacity)
                     }
@@ -115,7 +115,7 @@ struct HomeView: View {
                     }
 
                     VStack(spacing: 0) {
-                        FactRow(label: "Seen as", value: model.publicIP ?? (model.isOn ? "checking…" : "your own address"), mono: model.publicIP != nil)
+                        FactRow(label: "Seen as", value: model.publicIP ?? (model.isOn ? "checking…" : model.isBusy ? "nothing gets through yet" : "your own address"), mono: model.publicIP != nil)
                         FactRow(label: "Exit", value: model.exitDescription, mono: false)
                         FactRow(label: "Link", value: model.linkDescription, mono: false)
                     }
@@ -212,8 +212,8 @@ struct HomeView: View {
     private func pauseActions(_ until: Date) -> [HomeCard.Action] {
         var list = [HomeCard.Action("Resume now") { Task { await model.resumeAutomatic() } }]
         if until == OnDemand.untilConnect {
-            list.append(HomeCard.Action("In 15 min") { Task { await model.pause(for: 15 * 60) } })
-            list.append(HomeCard.Action("In 1 hour") { Task { await model.pause(for: 60 * 60) } })
+            list.append(HomeCard.Action("Resume in 15 min") { Task { await model.pause(for: 15 * 60) } })
+            list.append(HomeCard.Action("Resume in 1 hour") { Task { await model.pause(for: 60 * 60) } })
         }
         return list
     }

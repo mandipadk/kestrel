@@ -15,7 +15,12 @@ import os
 /// tells the engine to dial again at once.
 final class PacketTunnelProvider: NEPacketTunnelProvider {
     private let log = Logger(subsystem: "dev.mandip.kestrel", category: "tunnel")
-    private var running = false
+    /// Read by the packet threads, the health queue and the provider's own.
+    private let runningLock = OSAllocatedUnfairLock(initialState: false)
+    private var running: Bool {
+        get { runningLock.withLock { $0 } }
+        set { runningLock.withLock { $0 = newValue } }
+    }
 
     /// start_client keeps the first config it gets for the life of the
     /// process, so a start that reaches a process whose engine already ran
@@ -143,8 +148,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let message = String(decoding: messageData, as: UTF8.self)
         if message == "health" || message == "reset" {
             queue.async {
-                if message == "reset" { self.networkChanged("retry") }
-                completionHandler?(try? JSONSerialization.data(withJSONObject: self.healthReply()))
+                var reply = self.healthReply()
+                if message == "reset" {
+                    self.networkChanged("retry")
+                    reply = self.healthReply()
+                    reply["reset_accepted"] = self.lastReset?.accepted ?? false
+                }
+                completionHandler?(try? JSONSerialization.data(withJSONObject: reply))
             }
             return
         }
@@ -217,7 +227,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         var reply: [String: Any] = ["state": health.state]
         if let reason = health.reason { reply["reason"] = reason }
         if let downSince { reply["down_since"] = downSince.timeIntervalSince1970 }
-        if let reset = lastReset { reply["reset_accepted"] = reset.accepted }
+        if let reset = lastReset, reset.reason != "retry" {
+            reply["reset_at"] = reset.at.timeIntervalSince1970
+            reply["reset_accepted"] = reset.accepted
+        }
         return reply
     }
 
