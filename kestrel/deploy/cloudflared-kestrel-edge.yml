@@ -1,0 +1,14 @@
+# /etc/cloudflared-kestrel/config.yml on Frankfurt: Frankfurt's own Cloudflare
+# tunnel for its disguised address, so that address no longer runs through
+# Chicago. The credentials file sits beside this one (root only, never in git).
+# Back to the old path (through Chicago's tunnel and Switchback): on Chicago,
+#   cloudflared tunnel route dns --overwrite-dns switchback kestrel-edge-fra.mandip.dev
+# and to this one again:
+#   cloudflared tunnel route dns --overwrite-dns kestrel-fra kestrel-edge-fra.mandip.dev
+tunnel: a61f55bd-0747-4cab-875e-177ea4e71763
+credentials-file: /etc/cloudflared-kestrel/a61f55bd-0747-4cab-875e-177ea4e71763.json
+no-autoupdate: true
+ingress:
+  - hostname: kestrel-edge-fra.mandip.dev
+    service: http://127.0.0.1:8803
+  - service: http_status:404

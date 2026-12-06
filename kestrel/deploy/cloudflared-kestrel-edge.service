@@ -1,0 +1,13 @@
+[Unit]
+Description=Kestrel: Frankfurt's Cloudflare tunnel for its disguised address
+After=network-online.target sb-app-kestrel-edge-fra.service
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/cloudflared --no-autoupdate --config /etc/cloudflared-kestrel/config.yml tunnel run
+Restart=always
+RestartSec=5
+TimeoutStartSec=0
+
+[Install]
+WantedBy=multi-user.target
