@@ -31,13 +31,16 @@ final class Updates: NSObject, ObservableObject {
 
     private var sampleVersion: String?
 
+    /// Called just before Sparkle quits the app to relaunch the update.
+    var willRelaunch: (@MainActor () -> Void)?
+
     #if SPARKLE
     private var controller: SPUStandardUpdaterController!
     private var watching: [AnyCancellable] = []
 
     private override init() {
         super.init()
-        controller = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: self)
+        controller = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: self, userDriverDelegate: self)
         let updater = controller.updater
         updater.publisher(for: \.canCheckForUpdates).receive(on: RunLoop.main)
             .sink { [weak self] in self?.canCheck = $0 }.store(in: &watching)
@@ -74,6 +77,17 @@ final class Updates: NSObject, ObservableObject {
 }
 
 #if SPARKLE
+extension Updates: SPUUpdaterDelegate {
+    nonisolated func updaterWillRelaunchApplication(_ updater: SPUUpdater) {
+        // Sparkle calls this on the main thread, and quits right after
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { self.willRelaunch?() }
+        } else {
+            DispatchQueue.main.sync { MainActor.assumeIsolated { self.willRelaunch?() } }
+        }
+    }
+}
+
 /// A menu bar app has no Dock icon to bounce, so a scheduled check that finds
 /// an update while Kestrel is in the background shows it in the panel
 /// instead of a window over whatever the owner is doing.

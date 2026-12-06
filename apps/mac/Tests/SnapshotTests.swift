@@ -1,4 +1,5 @@
 import AppKit
+import NetworkExtension
 import SwiftUI
 import XCTest
 
@@ -51,6 +52,16 @@ final class SnapshotTests: XCTestCase {
         try render(MenuBarPanel().environmentObject(model(.connected)), "panel-connected")
         try render(MenuBarPanel().environmentObject(model(.off)), "panel-off")
         try render(MenuBarPanel().environmentObject(model(.welcome)), "panel-not-set-up")
+        try render(MenuBarPanel().environmentObject(model(.notReaching)), "panel-not-reaching")
+        try render(MenuBarPanel().environmentObject(model(.paused)), "panel-paused")
+        let dropped = model(.off)
+        dropped.error = PlainError.from(NSError(domain: NEVPNConnectionErrorDomain,
+                                                code: NEVPNConnectionError.authenticationFailed.rawValue)).sentence
+        dropped.errorAction = .scanNewCode
+        try render(MenuBarPanel().environmentObject(dropped), "panel-error")
+        TunnelExtension.shared.state = .needsRestart
+        try render(MenuBarPanel().environmentObject(model(.connected)), "panel-restart-needed")
+        TunnelExtension.shared.state = .unknown
         Updates.shared.applySample(waiting: "1.3", lastCheck: Date().addingTimeInterval(-3 * 3600))
         try render(MenuBarPanel().environmentObject(model(.connected)), "panel-update-ready")
         Updates.shared.applySample(waiting: nil, lastCheck: Date().addingTimeInterval(-3 * 3600))
@@ -59,6 +70,7 @@ final class SnapshotTests: XCTestCase {
         try render(SetupView().environmentObject(model(.welcome)), "setup")
         TunnelExtension.shared.state = .unknown
         try render(GeneralSettings().environmentObject(model(.connected)).frame(width: 500), "settings-general")
+        try render(GeneralSettings().environmentObject(model(.paused)).frame(width: 500), "settings-general-paused")
         try render(WiFiSettings().environmentObject(model(.connected)).frame(width: 500), "settings-wifi")
         try render(ThisMacSettings().environmentObject(model(.connected)).frame(width: 500), "settings-this-mac")
         try render(JustBlockedView().environmentObject(model(.connected)).frame(width: 460, height: 480), "just-blocked")

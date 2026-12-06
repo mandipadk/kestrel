@@ -22,6 +22,7 @@ targets:
     sources:
       - path: App
       - path: ../shared/TunnelModel.swift
+      - path: ../shared/TunnelSupport.swift
       - path: ../shared/DeviceKey.swift
       - path: ../shared/Theme.swift
       - path: ../shared/Fonts
@@ -39,6 +40,9 @@ targets:
         UIRequiresFullScreen: true
         NSCameraUsageDescription: Scan the setup code shown on your Kestrel page.
         UIAppFonts: [Geist.ttf, GeistMono.ttf]
+        # wakes the app when a timed pause of Connect automatically ends
+        UIBackgroundModes: [fetch]
+        BGTaskSchedulerPermittedIdentifiers: [dev.mandip.kestrel.resume-automatic]
         ITSAppUsesNonExemptEncryption: false
         # kestrel1: links from the Kestrel page set the iPhone up
         CFBundleURLTypes:
@@ -93,6 +97,7 @@ targets:
       - path: ../shared/Tests
       - path: ../shared/Engine.swift
       - path: ../shared/TunnelModel.swift
+      - path: ../shared/TunnelSupport.swift
       - path: ../shared/DeviceKey.swift
       - path: ../shared/Theme.swift
     settings:

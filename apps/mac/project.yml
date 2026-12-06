@@ -34,6 +34,7 @@ targets:
     sources:
       - path: App
       - path: ../shared/TunnelModel.swift
+      - path: ../shared/TunnelSupport.swift
       - path: ../shared/DeviceKey.swift
       - path: ../shared/Theme.swift
       - path: ../shared/Fonts
@@ -138,6 +139,7 @@ targets:
       - path: Tests
       - path: ../shared/Engine.swift
       - path: ../shared/TunnelModel.swift
+      - path: ../shared/TunnelSupport.swift
       - path: ../shared/DeviceKey.swift
       - path: ../shared/Theme.swift
       - path: App/MacViews.swift

@@ -109,6 +109,7 @@ extension TunnelModel {
     }
 
     var statusLine: String {
+        if notReachingExit { return "Kestrel keeps trying in the background." }
         if let since = connectedSince, isOn {
             return "Private since \(since.formatted(date: .omitted, time: .shortened))."
         }

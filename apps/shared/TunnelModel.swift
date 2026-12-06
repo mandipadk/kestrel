@@ -106,6 +106,7 @@ struct ExitReport: Equatable {
     }
 }
 
+
 @MainActor
 final class TunnelModel: ObservableObject {
     @Published var loaded = false
@@ -113,10 +114,27 @@ final class TunnelModel: ObservableObject {
     @Published var status: NEVPNStatus = .invalid
     @Published var connectedSince: Date?
     @Published var publicIP: String?
+    /// Connect automatically, as the owner set it: still on while paused.
     @Published var onDemand = false
+    /// Connect automatically is paused until then (`OnDemand.untilConnect`:
+    /// until the owner connects again), and comes back by itself.
+    @Published var pausedUntil: Date?
     @Published var trustedNetworks: [String] = []
     @Published var report: ExitReport?
     @Published var error: String?
+    /// The button that fixes `error`, when there is one.
+    @Published var errorAction: FixAction?
+    /// Whether an exit answers, while the tunnel is up (from the tunnel).
+    @Published private(set) var health: TunnelHealth?
+    /// The tunnel is up but no exit has answered for a while.
+    @Published private(set) var notReachingExit = false
+    /// The owner connected by hand while Connect automatically is on, so
+    /// trusted Wi-Fi leaves the tunnel alone until it next goes off.
+    @Published private(set) var connectedByHand = false
+    /// Bumped each time a setup code is saved (the setup window closes).
+    @Published private(set) var setupsSaved = 0
+    /// Why the tunnel went off, newest last.
+    @Published private(set) var drops: [Drop] = []
     /// All of the owner's exits this device knows (from its setup code, or
     /// learned from an exit's report), and the one to stay on (nil: automatic).
     @Published var exits: [KestrelExit] = []
@@ -126,17 +144,51 @@ final class TunnelModel: ObservableObject {
 
     private var manager: NETunnelProviderManager?
     private var observer: NSObjectProtocol?
+    private var wakeObserver: NSObjectProtocol?
     private var reportTask: Task<Void, Never>?
+    private var healthTask: Task<Void, Never>?
+    private var pauseTask: Task<Void, Never>?
     private let defaults = UserDefaults.standard
+    /// The Keychain copy of the setup code.
+    var keyStore: SecretStore = KeychainStore()
+    /// What the exit last said went wrong (a fallback reason).
+    private var lastExitError: String?
+    /// The owner turned the tunnel off: its going off is not a drop to report.
+    private var stopping = false
+    /// The app is restarting the tunnel (new settings, a new key, Try Again).
+    private(set) var restarting = false
+    /// `error` came from a drop, and goes once the tunnel is back up.
+    private var errorFromDrop = false
+    private var checkingAddress = false
 
     var isOn: Bool { status == .connected }
     var isBusy: Bool { [.connecting, .disconnecting, .reasserting].contains(status) }
+
+    /// Whether the tunnel is up or on its way, by the connection itself (the
+    /// published `status` arrives a moment after a change).
+    var tunnelActive: Bool { manager?.connection.status.isActive ?? false }
+
+    /// Connect automatically is on but paused.
+    var autoPaused: Bool { onDemand && pausedUntil != nil }
+
+    init() {
+        #if os(macOS)
+        // a pause that ended while the Mac slept, and dead sessions after sleep
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.appBecameActive() }
+        }
+        #endif
+    }
 
     func load() async {
         trustedNetworks = defaults.stringArray(forKey: "trustedNetworks") ?? []
         exits = (defaults.data(forKey: "exits")).flatMap { try? JSONDecoder().decode([KestrelExit].self, from: $0) } ?? []
         exitChoice = defaults.string(forKey: "exitChoice")
         link = defaults.string(forKey: "link")
+        pausedUntil = (defaults.object(forKey: "autoPausedUntil") as? Double).map { Date(timeIntervalSince1970: $0) }
+        drops = (defaults.data(forKey: "drops")).flatMap { try? JSONDecoder().decode([Drop].self, from: $0) } ?? []
+        var readable = true
         switch await Self.savedManager() {
         case .manager(let m):
             manager = m
@@ -148,22 +200,59 @@ final class TunnelModel: ObservableObject {
             // Not "no key yet": the key is most likely still saved. Don't open
             // setup (a second setup would make a second VPN configuration);
             // say so and read again shortly.
+            readable = false
             settingsUnreadable = true
             error = "The system didn't hand back Kestrel's VPN settings (\(why)). Kestrel will try again in a moment."
             scheduleReload()
         }
-        if let proto = manager?.protocolConfiguration as? NETunnelProviderProtocol,
-           let raw = proto.providerConfiguration?["key"] as? String {
-            device = DeviceKey.parse(raw)
-            if exits.isEmpty, let x = device?.x { exits = x }
-        }
-        onDemand = manager?.isOnDemandEnabled ?? false
+        adopt(manager)
         observe()
         // Settings saved by an older build are brought up to date (stealth
         // link, packet size, the exit list) here, once the tunnel is off:
         // saving while connected can drop the connection.
         refreshStatus()
+        // The configuration is gone (removed in the system's VPN settings,
+        // a restored or reset device) but the Keychain has the code: put it
+        // back without asking for the key again.
+        if readable { await rebuildIfMissing() }
+        // a pause kept from before: arrange its end (now, if it is over)
+        if let until = pausedUntil { setPause(until) }
         loaded = true
+    }
+
+    /// Takes the key and Connect automatically's state from a configuration
+    /// the system handed back.
+    private func adopt(_ m: NETunnelProviderManager?) {
+        if let raw = (m?.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["key"] as? String {
+            device = DeviceKey.parse(raw)
+            if exits.isEmpty, let x = device?.x { exits = x }
+            if device != nil { backUp(raw) }
+        }
+        let enabled = m?.isOnDemandEnabled ?? false
+        if enabled || m == nil {
+            // on in the system (perhaps turned on in its VPN settings): not paused
+            setPause(nil)
+        }
+        onDemand = enabled || pausedUntil != nil
+        connectedByHand = OnDemand.byHand(m?.onDemandRules)
+        if m != nil { defaults.set(onDemand, forKey: "onDemandWanted") }
+    }
+
+    /// Keeps the Keychain copy of the setup code current.
+    private func backUp(_ raw: String) {
+        if keyStore.read() != raw { keyStore.write(raw) }
+    }
+
+    private func rebuildIfMissing() async {
+        let hasKey = (manager?.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["key"] != nil
+        guard let (key, raw) = KeyBackup.codeToRebuild(configurationReadable: !settingsUnreadable, hasKey: hasKey,
+                                                       backup: keyStore.read()) else { return }
+        NSLog("Kestrel: the VPN configuration is missing; rebuilding it from the Keychain copy of the setup code")
+        // Connect automatically as it was
+        onDemand = defaults.bool(forKey: "onDemandWanted")
+        if await install(key, raw: raw) {
+            logDrop("VPN configuration was missing; rebuilt from the Keychain copy")
+        }
     }
 
     /// The configuration could not be read: true until a read works. While
@@ -184,19 +273,18 @@ final class TunnelModel: ObservableObject {
                 case .unreadable:
                     continue
                 case .none:
-                    // read fine, and there is truly nothing: not set up
+                    // read fine, and there is truly nothing: not set up (or
+                    // set up, and the configuration is gone: rebuild it)
                     self.settingsUnreadable = false
                     self.error = nil
+                    await self.rebuildIfMissing()
                 case .manager(let m):
                     self.manager = m
                     self.settingsUnreadable = false
                     self.error = nil
-                    if let raw = (m.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["key"] as? String {
-                        self.device = DeviceKey.parse(raw)
-                        if self.exits.isEmpty, let x = self.device?.x { self.exits = x }
-                    }
-                    self.onDemand = m.isOnDemandEnabled
+                    self.adopt(m)
                     self.refreshStatus()
+                    await self.rebuildIfMissing()
                 }
                 break
             }
@@ -242,20 +330,25 @@ final class TunnelModel: ObservableObject {
         }
     }
 
+    /// A start the owner asked for is under way (its failure is shown).
     private var attempting = false
 
     private func refreshStatus() {
         let conn = manager?.connection
         let previous = status
         status = conn?.status ?? .invalid
-        if status == .connected { attempting = false }
-        // A start that ends in Off: ask the system why, and say so.
-        if status == .disconnected, attempting, previous != .disconnected, let conn {
+        if status == .connected {
             attempting = false
-            conn.fetchLastDisconnectError { [weak self] err in
-                guard let err = err as NSError? else { return }
-                Task { @MainActor in self?.error = TunnelModel.explain(err) }
+            // the tunnel is back: an error from the drop is over
+            if errorFromDrop {
+                error = nil
+                errorAction = nil
+                errorFromDrop = false
             }
+        }
+        // Every drop keeps its reason; one the owner didn't ask for is shown.
+        if status == .disconnected, previous != .disconnected, previous != .invalid, let conn {
+            wentOff(conn)
         }
         connectedSince = status == .connected ? conn?.connectedDate : nil
         if status == .connected {
@@ -267,21 +360,132 @@ final class TunnelModel: ObservableObject {
             publicIP = nil
             reportTask?.cancel()
             reportTask = nil
-            if status == .disconnected { Task { await applyConfigIfIdle() } }
         }
+        if status == .connected || status == .reasserting {
+            startHealthChecks()
+        } else {
+            healthTask?.cancel()
+            healthTask = nil
+            health = nil
+            notReachingExit = false
+        }
+        if status == .disconnected {
+            Task { await applyConfigIfIdle() }
+            // a connection made by hand is over: trusted Wi-Fi turns
+            // Kestrel off again
+            if connectedByHand, !restarting {
+                connectedByHand = false
+                if onDemand, pausedUntil == nil {
+                    Task { await saveChange("put Connect automatically back") { self.applyOnDemand($0) } }
+                }
+            }
+        }
+    }
+
+    private func wentOff(_ conn: NEVPNConnection) {
+        let byOwner = stopping || restarting
+        let wasAttempt = attempting
+        stopping = false
+        attempting = false
+        conn.fetchLastDisconnectError { [weak self] err in
+            let err = err as NSError?
+            Task { @MainActor in self?.recordDrop(err, byOwner: byOwner, wasAttempt: wasAttempt) }
+        }
+    }
+
+    private func recordDrop(_ err: NSError?, byOwner: Bool, wasAttempt: Bool) {
+        guard let err else {
+            logDrop(byOwner ? "Turned off" : "Stopped by the system (Connect automatically, or another VPN)")
+            return
+        }
+        let plain = PlainError.from(err)
+        logDrop("\(plain.sentence) [\(plain.code)]")
+        // a restart's own stop and retries are its business; anything else is shown
+        guard !byOwner || wasAttempt else { return }
+        error = plain.sentence
+        errorAction = plain.action
+        errorFromDrop = true
+    }
+
+    private func logDrop(_ reason: String) {
+        drops = Array((drops + [Drop(at: Date(), reason: reason)]).suffix(12))
+        defaults.set(try? JSONEncoder().encode(drops), forKey: "drops")
     }
 
     /// Asks Cloudflare which address we appear from: the exit's, if all is well.
     func checkAddress() async {
-        guard let url = URL(string: "https://1.1.1.1/cdn-cgi/trace") else { return }
+        guard !checkingAddress, let url = URL(string: "https://1.1.1.1/cdn-cgi/trace") else { return }
+        checkingAddress = true
+        defer { checkingAddress = false }
         for _ in 0..<3 {
             if let (data, _) = try? await URLSession.shared.data(from: url),
                let text = String(data: data, encoding: .utf8),
                let line = text.split(separator: "\n").first(where: { $0.hasPrefix("ip=") }) {
+                guard isOn else { return }
                 publicIP = String(line.dropFirst(3))
                 return
             }
             try? await Task.sleep(nanoseconds: 1_500_000_000)
+        }
+    }
+
+    // MARK: - Whether an exit answers
+
+    /// While the tunnel is up, asks it every few seconds whether the engine
+    /// has a session with an exit.
+    private func startHealthChecks() {
+        guard healthTask == nil else { return }
+        healthTask = Task { [weak self] in
+            while !Task.isCancelled {
+                await self?.pollHealth()
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+            }
+        }
+    }
+
+    private func pollHealth() async {
+        guard let reply = await message("health"), var now = TunnelHealth(reply: reply) else { return }
+        // a tunnel from an older build says no "since": count from when it was first seen down
+        if !now.connected, now.downSince == nil { now.downSince = health?.downSince ?? Date() }
+        if now != health { health = now }
+        let stuck = (status == .connected || status == .reasserting) && now.notReaching()
+        if stuck != notReachingExit { notReachingExit = stuck }
+        // the address check failed while no exit answered: look again
+        if now.connected, isOn, publicIP == nil { Task { await checkAddress() } }
+    }
+
+    /// Why no exit answers: the engine's reason when it gives one.
+    var troubleReason: String {
+        if let reason = health?.reason { return reason }
+        if let reason = lastExitError { return reason }
+        let which = exits.count > 1 ? "Neither exit answers" : "The exit doesn't answer"
+        return "\(which). The exit may be down, this network may block it, or this device's key may have been revoked."
+    }
+
+    /// Try Again while no exit answers: the engine dials again at once (an
+    /// engine without that restarts with the tunnel).
+    func retryExit() async {
+        guard let reply = await message("reset") else {
+            await restartTunnel()
+            return
+        }
+        if reply["reset_accepted"] as? Bool == true {
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            await pollHealth()
+        } else {
+            await restartTunnel()
+        }
+    }
+
+    /// The fix behind an error's button.
+    func fix(_ action: FixAction) async {
+        switch action {
+        case .tryAgain:
+            if manager == nil { await load() }
+            if tunnelActive { await restartTunnel() } else { await connect() }
+        case .scanNewCode, .allowExtension:
+            // the views open the scanner or System Settings
+            break
         }
     }
 
@@ -322,18 +526,19 @@ final class TunnelModel: ObservableObject {
     }
 
     private func askExit(_ request: String) async {
-        guard let reply = await message("exit:\(request)") else { return }
+        guard isOn, let reply = await message("exit:\(request)") else { return }
         if let json = reply["exit"] as? [String: Any], let report = ExitReport(json: json) {
             self.report = report
+            lastExitError = nil
             await learnExits(report.exits)
+        } else if let err = reply["error"] as? String {
+            lastExitError = err
         }
     }
 
     // MARK: - Exits
 
-    /// The engine config for this device with its exits and choice. "Always
-    /// disguise" only goes to the engine once an exit has a disguised address:
-    /// without one it could never connect, and so never learn the addresses.
+    /// The engine config for this device with its exits and choice.
     func config(for key: DeviceKey) -> String {
         // "Always disguise" goes to the engine even before an address is
         // known: the engine then connects directly, and moves onto the
@@ -374,9 +579,10 @@ final class TunnelModel: ObservableObject {
             guard await waitForInstall() else { return }
         } else {
             if let failed = lastFailedSave, Date().timeIntervalSince(failed) < 60 { return }
-            guard !installing else { return }
+            guard !installing, !restarting else { return }
         }
-        guard !forgetting, !isOn, !isBusy, let key = device,
+        let connection = manager?.connection.status ?? .invalid
+        guard !forgetting, connection == .disconnected || connection == .invalid, let key = device,
               let proto = manager?.protocolConfiguration as? NETunnelProviderProtocol,
               let raw = proto.providerConfiguration?["key"] as? String,
               !DeviceKey.sameConfig(proto.providerConfiguration?["config"] as? String, config(for: key))
@@ -426,16 +632,44 @@ final class TunnelModel: ObservableObject {
         // a setting that changes nothing the engine sees (Always disguise
         // while no disguised address is known): no save, no reconnect
         if DeviceKey.sameConfig(proto.providerConfiguration?["config"] as? String, config(for: key)) { return }
-        let wasOn = isOn || isBusy
+        // by the connection's own status: the published one can lag a change
+        let wasOn = tunnelActive
         // a failed save leaves the tunnel as it is (its error stays shown):
         // reconnecting would only restart the old settings
         guard await install(key, raw: raw) else { return }
-        if wasOn, let m = manager {
-            m.connection.stopVPNTunnel()
-            for _ in 0..<40 where m.connection.status != .disconnected {
-                try? await Task.sleep(nanoseconds: 100_000_000)
-            }
-            await toggle()
+        if wasOn { await restartTunnel() }
+    }
+
+    /// Stops the tunnel and starts it again, so new settings or a new key
+    /// take effect. Waits for the old tunnel to be really off first, and
+    /// tries the start again if it fails at once.
+    func restartTunnel() async {
+        guard let m = manager, !restarting else { return }
+        restarting = true
+        defer { restarting = false }
+        if errorFromDrop || errorAction == .tryAgain {
+            error = nil
+            errorAction = nil
+        }
+        if await Reconnector.restart(SystemConnection(m.connection)) { return }
+        let err = await lastDisconnectError(m.connection)
+        let plain = err.map(PlainError.from)
+        error = plain?.sentence ?? "Kestrel couldn't connect again."
+        errorAction = plain?.action ?? .tryAgain
+        errorFromDrop = true
+    }
+
+    /// Starts the tunnel if it is off (an update replaced the tunnel's
+    /// extension, which takes its connection down). Answers whether it is up.
+    @discardableResult
+    func ensureUp() async -> Bool {
+        guard let m = manager else { return false }
+        return await Reconnector.ensureUp(SystemConnection(m.connection))
+    }
+
+    private func lastDisconnectError(_ conn: NEVPNConnection) async -> NSError? {
+        await withCheckedContinuation { cont in
+            conn.fetchLastDisconnectError { cont.resume(returning: $0 as NSError?) }
         }
     }
 
@@ -447,7 +681,8 @@ final class TunnelModel: ObservableObject {
     }
 
     private func message(_ text: String) async -> [String: Any]? {
-        guard let session = manager?.connection as? NETunnelProviderSession, status == .connected else { return nil }
+        guard let session = manager?.connection as? NETunnelProviderSession,
+              status == .connected || status == .reasserting else { return nil }
         return await withCheckedContinuation { cont in
             do {
                 try session.sendProviderMessage(Data(text.utf8)) { data in
@@ -460,14 +695,25 @@ final class TunnelModel: ObservableObject {
         }
     }
 
-    /// The engine's own view (state and recent log lines), from the running tunnel.
+    /// The engine's own view (state and recent log lines), from the running
+    /// tunnel, and why the tunnel last went off.
     func engineReport() async -> String {
-        guard isOn else {
-            return error ?? "Not connected. Last status: \(status.rawValue)."
+        var text: String
+        if status == .connected || status == .reasserting, let obj = await message("report") {
+            let logs = (obj["logs"] as? [String] ?? []).joined(separator: "\n")
+            text = "Engine: \(obj["state"] ?? "?")"
+            if notReachingExit { text += "\nNot reaching any exit: \(troubleReason)" }
+            if let reset = obj["last_reset"] as? String { text += "\nLast reset: \(reset)" }
+            text += "\n\n\(logs)"
+        } else {
+            text = error ?? "Not connected. Last status: \(status.rawValue)."
         }
-        guard let obj = await message("report") else { return "The tunnel didn't answer." }
-        let logs = (obj["logs"] as? [String] ?? []).joined(separator: "\n")
-        return "Engine: \(obj["state"] ?? "?")\n\n\(logs)"
+        if !drops.isEmpty {
+            text += "\n\nWhy it went off (newest first):\n" + drops.reversed().map {
+                "\($0.at.formatted(date: .abbreviated, time: .standard))  \($0.reason)"
+            }.joined(separator: "\n")
+        }
+        return text
     }
 
     // MARK: - Setup and switching
@@ -481,13 +727,20 @@ final class TunnelModel: ObservableObject {
 
     /// Sets this device up from a setup code: its exit list (with disguised
     /// addresses) replaces the one kept from before, keeping a disguised
-    /// address learnt for an exit the code doesn't give one for.
+    /// address learnt for an exit the code doesn't give one for. A new code
+    /// scanned while connected reconnects, so its key is the one in use.
     func setUp(_ key: DeviceKey, raw: String) async {
         if let x = key.x {
             exits = Self.exits(fromCode: x, keeping: exits)
             defaults.set(try? JSONEncoder().encode(exits), forKey: "exits")
         }
-        await install(key, raw: raw)
+        let wasOn = tunnelActive
+        let before = (manager?.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
+        guard await install(key, raw: raw) else { return }
+        setupsSaved += 1
+        let changed = before?["key"] as? String != raw
+            || !DeviceKey.sameConfig(before?["config"] as? String, config(for: key))
+        if wasOn && changed { await restartTunnel() }
     }
 
     /// A setup code's exit list, with a disguised address this device already
@@ -518,21 +771,55 @@ final class TunnelModel: ObservableObject {
     /// Saves this device's VPN configuration. True when it was saved.
     @discardableResult
     func install(_ key: DeviceKey, raw: String) async -> Bool {
+        if exits.isEmpty, let x = key.x { exits = x }
+        let saved = await persist("save Kestrel's VPN settings", create: true) { m in
+            let proto = NETunnelProviderProtocol()
+            proto.providerBundleIdentifier = "dev.mandip.kestrel.tunnel"
+            proto.serverAddress = key.endpoint
+            proto.providerConfiguration = ["config": self.config(for: key), "key": raw]
+            proto.disconnectOnSleep = false
+            m.protocolConfiguration = proto
+            m.localizedDescription = "Kestrel"
+            m.isEnabled = true
+            // a configuration made anew (a rebuild) gets Connect automatically back
+            if self.onDemand, (m.onDemandRules ?? []).isEmpty { self.applyOnDemand(m) }
+        }
+        guard saved else { return false }
+        device = key
+        error = nil
+        errorAction = nil
+        settingsUnreadable = false
+        backUp(raw)
+        refreshStatus()
+        return true
+    }
+
+    /// Saves a change to the existing configuration (see `persist`).
+    @discardableResult
+    private func saveChange(_ what: String, _ apply: @escaping (NETunnelProviderManager) -> Void) async -> Bool {
+        // nothing set up: nothing to change
+        guard manager != nil else { return true }
+        return await persist(what, create: false, apply)
+    }
+
+    /// Saves the VPN configuration with `apply`'s changes, one save at a time.
+    /// The first try uses the configuration this app last read. macOS refuses
+    /// that copy if anything else saved since ("configuration is stale"):
+    /// read it again and try once more. A configuration that can't be read is
+    /// never replaced by a new one, which would leave two Kestrel VPNs behind;
+    /// `create` makes one only when the system says there is none. A failure
+    /// is reported in `error`, starting with "Couldn't <what>".
+    private func persist(_ what: String, create: Bool, _ apply: @escaping (NETunnelProviderManager) -> Void) async -> Bool {
         let started = generation
         guard await waitForInstall() else {
             error = "Kestrel is still saving its VPN settings. Try again in a moment."
+            errorAction = nil
             return false
         }
         // removed while this waited: don't bring it back
         guard started == generation else { return false }
         installing = true
         defer { installing = false }
-        if exits.isEmpty, let x = key.x { exits = x }
-        // The first try uses the configuration this app last read. macOS
-        // refuses that copy if anything else saved since ("configuration is
-        // stale"): read it again and try once more. A configuration that
-        // can't be read is never replaced by a new one, which would leave
-        // two Kestrel VPNs behind.
         for attempt in 0..<2 {
             let m: NETunnelProviderManager
             // whether m is a configuration the system has (not a new one)
@@ -543,22 +830,21 @@ final class TunnelModel: ObservableObject {
                 switch await Self.savedManager() {
                 case .manager(let found): m = found
                 case .none:
+                    guard create else {
+                        error = "Couldn't \(what): Kestrel's VPN settings are missing."
+                        errorAction = .tryAgain
+                        return false
+                    }
                     m = NETunnelProviderManager()
                     saved = false
                 case .unreadable(let why):
                     lastFailedSave = Date()
-                    error = "The system did not save the VPN: its settings couldn't be read (\(why))."
+                    error = "Couldn't \(what): the system couldn't read Kestrel's VPN settings (\(why))."
+                    errorAction = nil
                     return false
                 }
             }
-            let proto = NETunnelProviderProtocol()
-            proto.providerBundleIdentifier = "dev.mandip.kestrel.tunnel"
-            proto.serverAddress = key.endpoint
-            proto.providerConfiguration = ["config": config(for: key), "key": raw]
-            proto.disconnectOnSleep = false
-            m.protocolConfiguration = proto
-            m.localizedDescription = "Kestrel"
-            m.isEnabled = true
+            apply(m)
             do {
                 try await m.saveToPreferences()
                 try await m.loadFromPreferences()
@@ -566,12 +852,8 @@ final class TunnelModel: ObservableObject {
                 // save) takes the configuration away; don't show it as set up
                 guard started == generation else { return false }
                 manager = m
-                device = key
-                error = nil
-                settingsUnreadable = false
                 lastFailedSave = nil
                 observe()
-                refreshStatus()
                 return true
             } catch let err as NSError where attempt == 0 && Self.isStale(err) {
                 continue
@@ -588,7 +870,10 @@ final class TunnelModel: ObservableObject {
                     }
                 }
                 lastFailedSave = Date()
-                self.error = "The system did not save the VPN: \(error.localizedDescription)"
+                let plain = PlainError.from(error as NSError)
+                self.error = "Couldn't \(what): \(plain.sentence)"
+                errorAction = nil
+                NSLog("Kestrel: couldn't \(what): \(plain.code)")
                 return false
             }
         }
@@ -601,73 +886,153 @@ final class TunnelModel: ObservableObject {
             || (err.domain == "NEConfigurationErrorDomain" && err.code == 5)
     }
 
+    /// Connects, or turns Kestrel off (pausing Connect automatically).
     func toggle() async {
-        guard let current = manager else { return }
-        error = nil
-        if isOn || isBusy {
-            if current.isOnDemandEnabled { await setOnDemand(false) }
-            current.connection.stopVPNTunnel()
-            return
+        guard let m = manager else { return }
+        let now = m.connection.status
+        if now.isActive || now == .disconnecting {
+            await disconnect()
+        } else {
+            await connect()
         }
+    }
+
+    /// Connects by hand. Ends a pause of Connect automatically, and keeps
+    /// trusted Wi-Fi from taking the connection down while it lasts.
+    func connect() async {
+        guard manager != nil else { return }
+        error = nil
+        errorAction = nil
+        errorFromDrop = false
+        stopping = false
         // a new exit list or choice waiting for the tunnel to be off; the
         // save may replace the manager (a stale copy is read again). If it
         // fails, the tunnel still starts, on the saved settings, and the
         // error says the change didn't take.
         await applyConfigIfIdle(userAsked: true)
-        guard let m = manager else { return }
-        do {
-            if !m.isEnabled {
+        guard let current = manager else { return }
+        if pausedUntil != nil { setPause(nil) }
+        let byHand = onDemand && !trustedNetworks.isEmpty
+        let rulesWrong = onDemand && (!current.isOnDemandEnabled || OnDemand.byHand(current.onDemandRules) != byHand)
+        if !current.isEnabled || rulesWrong {
+            connectedByHand = byHand
+            let saved = await saveChange("connect") { m in
                 m.isEnabled = true
-                try await m.saveToPreferences()
-                try await m.loadFromPreferences()
+                if self.onDemand { self.applyOnDemand(m) }
             }
+            if !saved, manager?.isEnabled != true { return }
+        }
+        guard let m = manager else { return }
+        // turning Connect automatically back on may have started it already
+        if m.connection.status.isActive { return }
+        do {
             attempting = true
             try m.connection.startVPNTunnel()
         } catch {
             attempting = false
-            self.error = "Could not connect: \(error.localizedDescription)"
+            let plain = PlainError.from(error as NSError)
+            self.error = plain.sentence
+            errorAction = plain.action
         }
     }
 
-    /// Turns the error the system kept from the last attempt into something
-    /// readable, keeping the code so a report can say exactly what happened.
-    static func explain(_ err: NSError) -> String {
-        var text = "Couldn't connect: \(err.localizedDescription)"
-        if err.domain != "dev.mandip.kestrel" {
-            text += " [\(err.domain) \(err.code)]"
-        }
-        if let under = err.userInfo[NSUnderlyingErrorKey] as? NSError {
-            text += " — \(under.localizedDescription) [\(under.domain) \(under.code)]"
-        }
-        return text
+    /// Turns Kestrel off. With Connect automatically on, that pauses it until
+    /// the owner connects again (the system would reconnect at once otherwise).
+    func disconnect() async {
+        guard let m = manager else { return }
+        if onDemand, pausedUntil == nil { await pause(until: OnDemand.untilConnect) }
+        stopping = true
+        m.connection.stopVPNTunnel()
     }
 
     // MARK: - Connect automatically, except on trusted Wi-Fi
 
-    /// The rules the system follows when "Connect automatically" is on: stay
-    /// off on trusted Wi-Fi, connect everywhere else.
+    /// The rules for this device's trusted Wi-Fi (see `OnDemand.rules`).
     static func onDemandRules(trusted: [String]) -> [NEOnDemandRule] {
-        var rules: [NEOnDemandRule] = []
-        if !trusted.isEmpty {
-            let home = NEOnDemandRuleDisconnect()
-            home.interfaceTypeMatch = .wiFi
-            home.ssidMatch = trusted
-            rules.append(home)
-        }
-        rules.append(NEOnDemandRuleConnect())
-        return rules
+        OnDemand.rules(trusted: trusted, connectedByHand: false)
+    }
+
+    /// Writes Connect automatically's state into a configuration about to be saved.
+    private func applyOnDemand(_ m: NETunnelProviderManager) {
+        m.onDemandRules = onDemand ? OnDemand.rules(trusted: trustedNetworks, connectedByHand: connectedByHand) : []
+        m.isOnDemandEnabled = onDemand && pausedUntil == nil
     }
 
     func setOnDemand(_ on: Bool) async {
-        guard let m = manager else { return }
-        m.onDemandRules = on ? Self.onDemandRules(trusted: trustedNetworks) : []
-        m.isOnDemandEnabled = on
-        do {
-            try await m.saveToPreferences()
-            onDemand = on
-        } catch {
-            self.error = "Could not change that setting: \(error.localizedDescription)"
+        guard manager != nil else { return }
+        let was = (onDemand, pausedUntil, connectedByHand)
+        onDemand = on
+        setPause(nil)
+        // turned on while connected: leave trusted Wi-Fi alone until it next goes off
+        connectedByHand = on && tunnelActive && !trustedNetworks.isEmpty
+        if await saveChange("change Connect automatically", { self.applyOnDemand($0) }) {
+            defaults.set(on, forKey: "onDemandWanted")
+        } else {
+            (onDemand, pausedUntil, connectedByHand) = was
+            setPause(was.1)
         }
+    }
+
+    /// Pauses Connect automatically until `until` (`OnDemand.untilConnect`:
+    /// until the owner connects again). It comes back by itself.
+    func pause(until: Date) async {
+        guard onDemand else { return }
+        setPause(until)
+        // the system's own switch is what keeps it off meanwhile
+        if manager?.isOnDemandEnabled == true {
+            await saveChange("pause Connect automatically") { $0.isOnDemandEnabled = false }
+        }
+    }
+
+    /// Pauses for a while from now (the panel's 15 minutes or an hour).
+    func pause(for seconds: TimeInterval) async {
+        await pause(until: Date().addingTimeInterval(seconds))
+    }
+
+    /// Ends a pause: Connect automatically is on again.
+    func resumeAutomatic() async {
+        guard pausedUntil != nil else { return }
+        setPause(nil)
+        guard onDemand else { return }
+        connectedByHand = connectedByHand && tunnelActive
+        await saveChange("turn Connect automatically back on") { self.applyOnDemand($0) }
+    }
+
+    /// Sets the pause, keeps it across launches, and arranges its end.
+    private func setPause(_ until: Date?) {
+        pausedUntil = until
+        if let until {
+            defaults.set(until.timeIntervalSince1970, forKey: "autoPausedUntil")
+        } else {
+            defaults.removeObject(forKey: "autoPausedUntil")
+        }
+        pauseTask?.cancel()
+        pauseTask = nil
+        guard let until, until != OnDemand.untilConnect else { return }
+        pauseTask = Task { [weak self] in
+            // the continuous clock counts the time the device sleeps
+            let wait = max(0, until.timeIntervalSinceNow)
+            try? await Task.sleep(until: .now + .milliseconds(Int(wait * 1000)), clock: .continuous)
+            guard !Task.isCancelled, let self, self.pausedUntil == until else { return }
+            await self.resumeAutomatic()
+        }
+    }
+
+    /// A timed pause that is over comes to an end (after sleep, or when the
+    /// iPhone app comes back: it may not have run when the time came).
+    func checkPause() {
+        Task { await resumeIfPauseOver() }
+    }
+
+    func resumeIfPauseOver() async {
+        guard let until = pausedUntil, until != OnDemand.untilConnect, until <= Date() else { return }
+        await resumeAutomatic()
+    }
+
+    /// The app came to the front (iPhone) or the Mac woke.
+    func appBecameActive() {
+        checkPause()
+        if status == .connected || status == .reasserting { Task { await pollHealth() } }
     }
 
     func setTrusted(_ networks: [String]) async {
@@ -676,7 +1041,8 @@ final class TunnelModel: ObservableObject {
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty && seen.insert($0).inserted }
         defaults.set(trustedNetworks, forKey: "trustedNetworks")
-        if onDemand { await setOnDemand(true) }
+        if trustedNetworks.isEmpty { connectedByHand = false }
+        if onDemand { await saveChange("save your trusted Wi-Fi") { self.applyOnDemand($0) } }
     }
 
     /// The Wi-Fi network this device is on, when the system will say.
@@ -690,23 +1056,55 @@ final class TunnelModel: ObservableObject {
         #endif
     }
 
-    enum SampleState: String { case welcome, off, connected }
+    // MARK: - Updates (Mac)
+
+    /// Before the app quits to update: whether the tunnel was up, so the new
+    /// build can bring it back if the update takes it down.
+    func rememberStateForRelaunch() {
+        if tunnelActive {
+            defaults.set(Date().timeIntervalSince1970, forKey: "upBeforeRelaunch")
+        } else {
+            defaults.removeObject(forKey: "upBeforeRelaunch")
+        }
+    }
+
+    /// Whether the tunnel was up just before an update relaunched the app
+    /// (within the last 10 minutes); asking clears it.
+    func takeUpBeforeRelaunch() -> Bool {
+        defer { defaults.removeObject(forKey: "upBeforeRelaunch") }
+        guard let at = defaults.object(forKey: "upBeforeRelaunch") as? Double else { return false }
+        return Date().timeIntervalSince1970 - at < 600
+    }
+
+    enum SampleState: String { case welcome, off, connected, notReaching, paused }
 
     /// Fills the model with labelled sample data instead of the real VPN
     /// (screenshots and previews only; the app does this when launched with
     /// -KestrelSample <state>).
     func applySample(_ state: SampleState) {
         loaded = true
+        keyStore = MemoryStore()
         device = state == .welcome ? nil : Sample.device
         trustedNetworks = ["Home 5G", "Studio"]
         onDemand = true
-        if state == .connected {
+        switch state {
+        case .connected:
             status = .connected
             connectedSince = Calendar.current.date(bySettingHour: 9, minute: 41, second: 0, of: Date())
             publicIP = "203.0.113.7"
             report = Sample.report
             exits = Sample.exits
-        } else {
+        case .notReaching:
+            status = .reasserting
+            exits = Sample.exits
+            exitChoice = "Frankfurt"
+            health = TunnelHealth(connected: false, reason: "The exit refused this device: its key was revoked.",
+                                  downSince: Date().addingTimeInterval(-40))
+            notReachingExit = true
+        case .paused:
+            status = .disconnected
+            pausedUntil = Calendar.current.date(bySettingHour: 10, minute: 42, second: 0, of: Date())
+        case .welcome, .off:
             status = .disconnected
         }
     }
@@ -720,7 +1118,10 @@ final class TunnelModel: ObservableObject {
     /// Removing this device: nothing may save its configuration back meanwhile.
     private var forgetting = false
 
+    /// Removes the key: the VPN configuration and the Keychain copy.
     func forget() async {
+        // the copy goes even if the configuration is already gone
+        keyStore.delete()
         guard manager != nil else { return }
         forgetting = true
         defer { forgetting = false }
@@ -728,22 +1129,29 @@ final class TunnelModel: ObservableObject {
         // bring the device back
         generation += 1
         // before the first await: a status change during the removal must
-        // find no device to save
+        // find no device to save, and no copy to rebuild it from
         device = nil
+        keyStore.delete()
         // a save in flight finishes first, so the removal comes after it
         _ = await waitForInstall()
         guard let m = manager else { return }
+        stopping = true
         m.connection.stopVPNTunnel()
         try? await m.removeFromPreferences()
         manager = nil
         report = nil
         onDemand = false
+        setPause(nil)
+        connectedByHand = false
         exits = []
         exitChoice = nil
         link = nil
+        error = nil
+        errorAction = nil
         defaults.removeObject(forKey: "exits")
         defaults.removeObject(forKey: "exitChoice")
         defaults.removeObject(forKey: "link")
+        defaults.removeObject(forKey: "onDemandWanted")
         refreshStatus()
     }
 }
