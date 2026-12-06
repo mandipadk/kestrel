@@ -318,7 +318,11 @@ final class TunnelModel: ObservableObject {
                 try? await Task.sleep(nanoseconds: attempt < 24 ? 5_000_000_000 : 30_000_000_000)
                 attempt += 1
                 guard let self, self.settingsUnreadable else { break }
-                switch await Self.savedManager() {
+                let generationBefore = self.generation
+                let read = await Self.savedManager()
+                // removed while it read: what it read is gone
+                guard self.generation == generationBefore, !self.forgetting else { break }
+                switch read {
                 case .unreadable:
                     continue
                 case .none:
@@ -1315,18 +1319,32 @@ final class TunnelModel: ObservableObject {
         device = nil
         keyStore.delete()
         configTask?.cancel()
+        reloadTask?.cancel()
+        reloadTask = nil
         ownerStoppedAt = Date()
         // a save in flight finishes first, so the removal comes after it
         _ = await waitForInstall()
         // a rebuild that saved meanwhile left its configuration unadopted: find it
         var m = manager
-        if m == nil, case .manager(let found) = await Self.savedManager() { m = found }
+        var removed = true
+        if m == nil {
+            switch await Self.savedManager() {
+            case .manager(let found): m = found
+            case .none: break
+            case .unreadable: removed = false
+            }
+        }
         if let m {
             stopping = true
             m.connection.stopVPNTunnel()
-            try? await m.removeFromPreferences()
+            do {
+                try await m.removeFromPreferences()
+            } catch {
+                removed = false
+            }
         }
         keyStore.delete()
+        device = nil
         manager = nil
         report = nil
         onDemand = false
@@ -1335,7 +1353,8 @@ final class TunnelModel: ObservableObject {
         exits = []
         exitChoice = nil
         link = nil
-        error = nil
+        // the key is still in the system's VPN settings: say so, so it can be removed there
+        error = removed ? nil : "Kestrel couldn't remove its VPN settings. Remove Kestrel in the system's VPN settings, or try again."
         errorAction = nil
         defaults.removeObject(forKey: "exits")
         defaults.removeObject(forKey: "exitChoice")
