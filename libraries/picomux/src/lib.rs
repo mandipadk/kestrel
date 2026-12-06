@@ -27,7 +27,7 @@ use bytes::Bytes;
 use frame::{CMD_FIN, CMD_MORE, CMD_NOP, CMD_PING, CMD_PONG, CMD_PSH, CMD_SYN, Frame};
 use futures_concurrency::future::Race;
 use futures_util::{FutureExt, future::Shared};
-use geph5_rt::{Task, TaskReaper, TimeoutExt, pooled_read, spawn};
+use geph5_rt::{Task, TaskReaper, pooled_read, spawn};
 use outgoing::Outgoing;
 use parking_lot::Mutex;
 use pin_project::pin_project;
@@ -872,7 +872,7 @@ impl sillad::Pipe for Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use geph5_rt::block_on;
+    use geph5_rt::{TimeoutExt, block_on};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tracing_test::traced_test;
 

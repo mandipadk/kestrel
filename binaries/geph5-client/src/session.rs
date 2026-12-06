@@ -925,7 +925,7 @@ async fn open_tunnel_on_session_with_timeout(
     // from in the last second, a ping goes out; the owner's exits answer at
     // once, so a few seconds of silence means the exit is gone: the session
     // dies and the device fails over, rather than after the open timeout.
-    if session.is_kestrel() {
+    if owner_exit(ctx, session) {
         session.mux.probe(crate::kestrel_exits::PING_TIMEOUT);
     }
 
@@ -947,7 +947,7 @@ async fn open_tunnel_on_session_with_timeout(
     .ok_or_else(|| {
         // Only this stream failed: the destination may just be slow. The
         // session dies only if its peer has gone silent too.
-        session.mux.probe(if session.is_kestrel() {
+        session.mux.probe(if owner_exit(ctx, session) {
             crate::kestrel_exits::PING_TIMEOUT
         } else {
             OPEN_TIMEOUT_PROBE
@@ -994,6 +994,17 @@ async fn open_tunnel_on_session_with_timeout(
         "tunnel opened"
     );
     Ok(stream)
+}
+
+/// Kestrel: a device (no broker) whose sessions all go to the owner's exits.
+fn is_kestrel_device(ctx: &AnyCtx<Config>) -> bool {
+    ctx.init().kestrel_device.is_some() && ctx.init().broker.is_none()
+}
+
+/// Kestrel: whether `session` is to one of the owner's exits, which answer
+/// pings at once (an exit-list session, or any session of a device).
+fn owner_exit(ctx: &AnyCtx<Config>, session: &ConnectedSession) -> bool {
+    session.is_kestrel() || is_kestrel_device(ctx)
 }
 
 fn rand_duration_secs((min_s, max_s): (u64, u64)) -> Duration {
@@ -1401,7 +1412,9 @@ async fn finish_session(
         exit: exit.clone(),
         bridge: bridge_addr_for_session(Some(addr), &exit),
     };
-    let mux = start_mux(authed_pipe, kestrel_exit.is_some());
+    // Kestrel: a device's sessions all go to the owner's exits, with or
+    // without an exit list
+    let mux = start_mux(authed_pipe, kestrel_exit.is_some() || is_kestrel_device(ctx));
 
     // Register session metadata before exposing the session to the pool.
     mux.open(&serde_json::to_vec(&ctx.init().sess_metadata)?)
