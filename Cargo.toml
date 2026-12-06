@@ -4,11 +4,13 @@ members = ["libraries/*", "binaries/*"]
 resolver = "2"
 
 [workspace.package]
-version = "0.5.0"
+version = "0.5.6"
 repository = "https://github.com/geph-official/geph5"
 license = "ISC"
 edition = "2024"
 
+[workspace.dependencies]
+sqlx = { version = "0.9.1", features = ["runtime-tokio"] }
 
 [patch.crates-io]
 # ipstack-geph = { path = "../ipstack-geph" }
@@ -23,9 +25,6 @@ lto = "thin"
 [profile.dev]
 panic = "abort"
 opt-level = 1
-
-[profile.dev.package.num-bigint-dig]
-opt-level = 3
 
 
 [profile.release-dbg]

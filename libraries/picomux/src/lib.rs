@@ -49,6 +49,42 @@ pub struct LivenessConfig {
     pub timeout: Duration,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PingStats {
+    pub seq: u64,
+    pub last: Duration,
+    pub srtt: Duration,
+    pub jitter: Duration,
+}
+
+impl PingStats {
+    /// Updates a Jacobson EWMA RTT/jitter estimator with a new sample
+    /// (`alpha = 1/4`, `beta = 1/2` for responsive tracking).
+    pub fn record(slot: &mut Option<Self>, sample: Duration) {
+        match slot {
+            Some(stats) => {
+                let diff = stats.srtt.abs_diff(sample);
+                stats.srtt = Duration::from_secs_f64(
+                    stats.srtt.as_secs_f64() * 0.75 + sample.as_secs_f64() * 0.25,
+                );
+                stats.jitter = Duration::from_secs_f64(
+                    stats.jitter.as_secs_f64() * 0.5 + diff.as_secs_f64() * 0.5,
+                );
+                stats.last = sample;
+                stats.seq = stats.seq.wrapping_add(1);
+            }
+            None => {
+                *slot = Some(Self {
+                    seq: 1,
+                    last: sample,
+                    srtt: sample,
+                    jitter: Duration::ZERO,
+                });
+            }
+        }
+    }
+}
+
 impl Default for LivenessConfig {
     fn default() -> Self {
         Self {
@@ -66,9 +102,11 @@ pub struct PicoMux {
     send_liveness: async_channel::Sender<LivenessConfig>,
     liveness: LivenessConfig,
 
-    last_ping: Arc<Mutex<Option<Duration>>>,
+    ping_stats: Arc<Mutex<Option<PingStats>>>,
 
     debloat: Arc<AtomicBool>,
+    killed: Arc<AtomicBool>,
+    kill_tx: Mutex<Option<oneshot::Sender<std::io::Error>>>,
 }
 
 impl PicoMux {
@@ -82,8 +120,10 @@ impl PicoMux {
         let (send_liveness, recv_liveness) = async_channel::unbounded();
         let liveness = LivenessConfig::default();
         send_liveness.try_send(liveness).unwrap();
-        let last_ping = Arc::new(Mutex::new(None));
+        let ping_stats = Arc::new(Mutex::new(None));
         let debloat: Arc<AtomicBool> = Arc::new(Default::default());
+        let killed = Arc::new(AtomicBool::new(false));
+        let (kill_tx, kill_rx) = oneshot::channel();
         let task = spawn(
             picomux_inner(
                 read,
@@ -91,8 +131,9 @@ impl PicoMux {
                 send_accepted,
                 recv_open_req,
                 recv_liveness,
-                last_ping.clone(),
+                ping_stats.clone(),
                 debloat.clone(),
+                kill_rx,
             )
             .map(Arc::new),
         )
@@ -105,14 +146,25 @@ impl PicoMux {
             send_liveness,
             liveness,
 
-            last_ping,
+            ping_stats,
             debloat,
+            killed,
+            kill_tx: Mutex::new(Some(kill_tx)),
         }
     }
 
     /// Returns whether the mux is alive.
     pub fn is_alive(&self) -> bool {
-        self.task.peek().is_none()
+        !self.killed.load(Ordering::Acquire) && self.task.peek().is_none()
+    }
+
+    /// Forcibly terminates the mux with the given error, tearing down all
+    /// streams and waking any `wait_until_dead` / `open` / `accept` callers.
+    pub fn kill(&self, err: std::io::Error) {
+        self.killed.store(true, Ordering::Release);
+        if let Some(tx) = self.kill_tx.lock().take() {
+            let _ = tx.send(err);
+        }
     }
 
     /// Returns whether debloat mode is on. Turning on debloat mode activates a **receive-side** anti-bufferbloat algorithm.
@@ -136,6 +188,12 @@ impl PicoMux {
         let _ = self.send_liveness.try_send(liveness);
     }
 
+    /// Sends a ping now, timed by the current liveness configuration: no pong
+    /// within its timeout kills the mux.
+    pub fn ping_now(&self) {
+        let _ = self.send_liveness.try_send(self.liveness);
+    }
+
     /// Accepts a new stream from the peer.
     pub async fn accept(&self) -> std::io::Result<Stream> {
         let err = self.wait_error();
@@ -151,15 +209,16 @@ impl PicoMux {
 
     /// Reads the latency from the last successful ping.
     pub fn last_latency(&self) -> Option<Duration> {
-        *self.last_ping.lock()
+        self.ping_stats.lock().map(|stats| stats.last)
+    }
+
+    /// Reads smoothed RTT and jitter statistics from successful pings.
+    pub fn ping_stats(&self) -> Option<PingStats> {
+        *self.ping_stats.lock()
     }
 
     /// Opens a new stream to the peer, putting the given metadata in the stream.
     pub async fn open(&self, metadata: &[u8]) -> std::io::Result<Stream> {
-        {
-            tracing::debug!("forcing a ping based on open");
-            let _ = self.send_liveness.try_send(self.liveness);
-        }
         let (send, recv) = oneshot::channel();
         let _ = self
             .send_open_req
@@ -196,8 +255,9 @@ async fn picomux_inner(
     send_accepted: async_channel::Sender<Stream>,
     mut recv_open_req: Receiver<(Bytes, oneshot::Sender<Stream>)>,
     recv_liveness: async_channel::Receiver<LivenessConfig>,
-    last_ping: Arc<Mutex<Option<Duration>>>,
+    ping_stats: Arc<Mutex<Option<PingStats>>>,
     debloat: Arc<AtomicBool>,
+    kill_rx: oneshot::Receiver<std::io::Error>,
 ) -> Result<Infallible, std::io::Error> {
     let reaper = TaskReaper::new();
     let mut inner_read = BufReader::with_capacity(MSS * 4, read);
@@ -373,7 +433,10 @@ async fn picomux_inner(
                     futures_util::future::pending().await
                 }
             };
-            if let Ok(info) = (tick, recv_liveness.recv()).race().await {
+            if let Ok(mut info) = (tick, recv_liveness.recv()).race().await {
+                while let Ok(newer) = recv_liveness.try_recv() {
+                    info = newer;
+                }
                 lc = Some(info);
                 let ping_body = serde_json::to_vec(&PingInfo {
                     next_ping_in_ms: info.ping_interval.as_millis() as _,
@@ -395,8 +458,9 @@ async fn picomux_inner(
                         "ping-pong timed out",
                     ));
                 }
-                tracing::info!(latency = debug(start.elapsed()), "PONG received");
-                last_ping.lock().replace(start.elapsed());
+                let elapsed = start.elapsed();
+                tracing::debug!(latency = debug(elapsed), "PONG received");
+                PingStats::record(&mut ping_stats.lock(), elapsed);
             } else {
                 return futures_util::future::pending().await;
             }
@@ -474,7 +538,13 @@ async fn picomux_inner(
             }
         }
     };
-    let result = (open_req_loop, ping_loop, read_loop).race().await;
+    let kill_fut = async {
+        match kill_rx.await {
+            Ok(err) => Err(err),
+            Err(_) => futures_util::future::pending().await,
+        }
+    };
+    let result = (open_req_loop, ping_loop, read_loop, kill_fut).race().await;
     if let Err(e) = &result {
         tracing::warn!(
             err = %e,
@@ -643,6 +713,62 @@ mod tests {
                 assert_eq!(buf, b"Hello, world!");
             };
             (a_proc, b_proc).race().await
+        })
+    }
+
+    #[test]
+    fn test_ping_stats_ewma() {
+        let mut slot = None;
+        PingStats::record(&mut slot, Duration::from_millis(100));
+        let first = slot.unwrap();
+        assert_eq!(first.seq, 1);
+        assert_eq!(first.last, Duration::from_millis(100));
+        assert_eq!(first.srtt, Duration::from_millis(100));
+        assert_eq!(first.jitter, Duration::ZERO);
+
+        PingStats::record(&mut slot, Duration::from_millis(180));
+        let second = slot.unwrap();
+        assert_eq!(second.seq, 2);
+        assert_eq!(second.last, Duration::from_millis(180));
+        // srtt = 0.75 * 100 + 0.25 * 180 = 120ms
+        assert_eq!(second.srtt, Duration::from_millis(120));
+        // jitter = 0.5 * 0 + 0.5 * |180 - 100| = 40ms
+        assert_eq!(second.jitter, Duration::from_millis(40));
+    }
+
+    #[test]
+    fn test_picomux_kill_marks_dead_and_tears_down_streams() {
+        block_on(async move {
+            let (picomux_a, _picomux_b) = setup_picomux_pair().await;
+            assert!(picomux_a.is_alive());
+
+            let mut stream = picomux_a.open(b"hung").await.unwrap();
+
+            picomux_a.kill(std::io::Error::new(
+                ErrorKind::TimedOut,
+                "tunnel open timed out",
+            ));
+            // Immediately visible before polling.
+            assert!(!picomux_a.is_alive());
+            // Idempotent on repeated calls.
+            picomux_a.kill(std::io::Error::other("ignored second kill"));
+
+            let err = picomux_a
+                .wait_until_dead()
+                .timeout(Duration::from_secs(1))
+                .await
+                .expect("wait_until_dead should resolve promptly")
+                .unwrap_err();
+            assert!(err.to_string().contains("tunnel open timed out"));
+
+            // Existing open streams are torn down (EOF/error) immediately.
+            let mut buf = [0u8; 8];
+            let read_res = stream
+                .read(&mut buf)
+                .timeout(Duration::from_secs(1))
+                .await
+                .expect("stream read should unblock after kill");
+            assert!(matches!(read_res, Ok(0) | Err(_)));
         })
     }
 }

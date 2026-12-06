@@ -83,12 +83,11 @@ impl Handshake {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand_core::OsRng;
     use x25519_dalek::EphemeralSecret;
 
     #[test]
     fn test_handshake_encryption_decryption() {
-        let secret = EphemeralSecret::random_from_rng(OsRng);
+        let secret = EphemeralSecret::random();
         let eph_pk = x25519_dalek::PublicKey::from(&secret);
         let timestamp = 123456789;
         let padding_len = 32;
@@ -115,7 +114,7 @@ mod tests {
 
     #[test]
     fn test_handshake_bytes_round_trip() {
-        let secret = EphemeralSecret::random_from_rng(OsRng);
+        let secret = EphemeralSecret::random();
         let eph_pk = x25519_dalek::PublicKey::from(&secret);
         let timestamp = 123456789;
         let padding_len = 32;

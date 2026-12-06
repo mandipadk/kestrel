@@ -28,10 +28,26 @@ struct CliArgs {
 
 fn main() -> anyhow::Result<()> {
     let args = CliArgs::parse();
-    let config: serde_json::Value = serde_yaml::from_slice(&std::fs::read(args.config)?)?;
+    #[cfg(unix)]
+    let vpn_fd = args
+        .vpn_fd
+        .map(|fd| {
+            use std::os::fd::{FromRawFd, OwnedFd};
+            // The CLI receives a number from argv. Ask the kernel for an owned
+            // descriptor before any runtime threads start or config files open.
+            let owned = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+            if owned < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: fcntl returned a new descriptor exclusively owned by this process.
+            Ok(unsafe { OwnedFd::from_raw_fd(owned) })
+        })
+        .transpose()
+        .context("invalid inherited VPN descriptor")?;
+    let config: serde_json::Value = serde_saphyr::from_slice(&std::fs::read(args.config)?)?;
     let config: Config = serde_json::from_value(config)?;
     #[cfg(unix)]
-    let client = Client::start_with_vpn_fd(config, args.vpn_fd);
+    let client = Client::start_with_vpn_fd(config, vpn_fd);
     #[cfg(not(unix))]
     let client = Client::start(config);
 

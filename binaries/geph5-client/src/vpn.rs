@@ -17,11 +17,11 @@ use std::time::Instant;
 use anyctx::AnyCtx;
 use anyhow::Context;
 use futures_concurrency::future::Race as _;
-use futures_concurrency::future::TryJoin as _;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::{
-    client::CtxField, litecopy::litecopy, session::open_conn, spoof_dns::fake_dns_respond,
+    client::CtxField, litecopy::litecopy_bidirectional, session::open_conn,
+    spoof_dns::fake_dns_respond,
     taskpool::add_task,
 };
 
@@ -149,16 +149,7 @@ pub async fn vpn_loop(ctx: &AnyCtx<crate::Config>) -> anyhow::Result<()> {
                         }
                     };
                     tracing::trace!(peer_addr = display(peer_addr), "dialed through VPN");
-                    let (read_tunneled, write_tunneled) = tokio::io::split(tunneled);
-                    let (read_captured, write_captured) = tokio::io::split(captured);
-                    // try_join, not race: a half-close in one direction must not
-                    // drop the other; an error in either still short-circuits.
-                    (
-                        litecopy(read_tunneled, write_captured),
-                        litecopy(read_captured, write_tunneled),
-                    )
-                        .try_join()
-                        .await?;
+                    litecopy_bidirectional(tunneled, captured).await?;
                     anyhow::Ok(())
                 });
 
@@ -211,14 +202,19 @@ pub async fn vpn_loop(ctx: &AnyCtx<crate::Config>) -> anyhow::Result<()> {
                                 #[allow(unreachable_code)]
                                 anyhow::Ok(())
                             };
+                            let udp_headers = if local_addr.is_ipv4() { 28 } else { 48 };
+                            let max_payload = usize::from(mtu) - udp_headers;
                             let dn_loop = async {
+                                let mut buf = Vec::new();
                                 loop {
                                     let mut len_buf = [0u8; 2];
                                     read_tunneled.read_exact(&mut len_buf).await?;
                                     let len = u16::from_le_bytes(len_buf) as usize;
-                                    let mut buf = vec![0u8; len];
+                                    buf.resize(len, 0);
                                     read_tunneled.read_exact(&mut buf).await?;
-                                    captured.send(&buf).await?;
+                                    if len <= max_payload {
+                                        captured.send(&buf).await?;
+                                    }
                                 }
                                 #[allow(unreachable_code)]
                                 anyhow::Ok(())

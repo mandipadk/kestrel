@@ -110,6 +110,9 @@ fn rand_secret() -> [u8; 32] {
 pub struct DeviceCredential {
     pub device: String,
     pub timestamp: u64,
+    /// Encoded as 64 bytes, as ed25519-dalek 2 did, so devices and exits on
+    /// either side of the dalek 3 upgrade still understand each other.
+    #[serde(with = "geph5_broker_protocol::signature_bytes")]
     pub signature: Signature,
 }
 

@@ -16,7 +16,7 @@
 
 use std::{
     sync::{
-        RwLock,
+        Arc, RwLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
@@ -45,7 +45,13 @@ pub const PING_TIMEOUT: Duration = Duration::from_secs(3);
 /// The most one attempt (dial and handshake) at one exit may take.
 const ATTEMPT: Duration = Duration::from_secs(10);
 
-static ACTIVE: CtxField<AtomicUsize> = |_| AtomicUsize::new(NONE);
+static ACTIVE: CtxField<Arc<AtomicUsize>> = |_| Arc::new(AtomicUsize::new(NONE));
+
+/// The slot holding the exit in use; each session keeps it to tell whether it
+/// is still on that exit.
+pub fn active_slot(ctx: &AnyCtx<Config>) -> Arc<AtomicUsize> {
+    ctx.get(ACTIVE).clone()
+}
 
 /// Whether the latest exit connection went over the disguised address.
 static DISGUISED: CtxField<std::sync::atomic::AtomicBool> =
@@ -208,7 +214,7 @@ async fn reconsider(ctx: &AnyCtx<Config>) -> anyhow::Result<()> {
         exits.into_iter().map(|(i, e)| attempt(ctx, i, e)).collect();
     let mut winner = None;
     while let Some(r) = racing.next().await {
-        if let Ok((_, descriptor, idx)) = r {
+        if let Ok((_, _, descriptor, idx)) = r {
             winner = Some((idx, descriptor.city));
             break;
         }
@@ -218,6 +224,7 @@ async fn reconsider(ctx: &AnyCtx<Config>) -> anyhow::Result<()> {
     let now = slot.load(Ordering::SeqCst);
     if now != NONE && now != idx && slot.compare_exchange(now, idx, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
         tracing::info!(exit = city.as_str(), "moving to the faster exit");
+        crate::session::exit_switched(ctx);
     }
     Ok(())
 }
@@ -228,14 +235,7 @@ pub fn active(ctx: &AnyCtx<Config>) -> Option<usize> {
     (i != NONE).then_some(i)
 }
 
-/// Returns once the exit in use is no longer `idx`.
-pub async fn until_switched_from(ctx: &AnyCtx<Config>, idx: usize) {
-    while ctx.get(ACTIVE).load(Ordering::SeqCst) == idx {
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-}
-
-type Connected = (Box<dyn Pipe>, ExitDescriptor, usize);
+type Connected = (Box<dyn Pipe>, ed25519_dalek::VerifyingKey, ExitDescriptor, usize);
 
 /// Dials an exit directly, over its disguised address, or both: in automatic
 /// mode the disguised address joins after `DISGUISE_AFTER` (at once if it was
@@ -302,11 +302,12 @@ async fn dial_link(
 async fn attempt(ctx: &AnyCtx<Config>, idx: usize, exit: KestrelExit) -> anyhow::Result<Connected> {
     async {
         let (pubkey, descriptor, pipe, disguised) = dial_link(ctx, &exit).await?;
-        let authed = client_auth(ctx, pipe, pubkey)
+        // a Kestrel device has no broker: its credential is its device key
+        let authed = client_auth(ctx, bytes::Bytes::new(), pipe, pubkey)
             .await
             .context("could not client auth")?;
         ctx.get(DISGUISED).store(disguised, Ordering::SeqCst);
-        anyhow::Ok((Box::new(authed) as Box<dyn Pipe>, descriptor, idx))
+        anyhow::Ok((Box::new(authed) as Box<dyn Pipe>, pubkey, descriptor, idx))
     }
     .timeout(ATTEMPT)
     .await
@@ -361,12 +362,13 @@ pub async fn connect(
     };
 
     // all sessions use one exit: the first choice sticks, a failover moves it
-    let idx = won.2;
+    let idx = won.3;
     let slot = ctx.get(ACTIVE);
     let before = current.unwrap_or(NONE);
     match slot.compare_exchange(before, idx, Ordering::SeqCst, Ordering::SeqCst) {
         Ok(_) if before != idx => {
-            tracing::info!(exit = won.1.city.as_str(), "using this exit");
+            tracing::info!(exit = won.2.city.as_str(), "using this exit");
+            crate::session::exit_switched(ctx);
         }
         Ok(_) => {}
         Err(now) if now == idx => {}

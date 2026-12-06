@@ -17,14 +17,13 @@
 use std::{collections::HashMap, net::SocketAddr, sync::Arc, sync::OnceLock};
 
 use anyhow::Context;
-use futures_concurrency::future::TryJoin as _;
 use sillad::{
     listener::Listener,
     tcp::{TcpListener, TcpPipe},
 };
 use tokio::sync::Mutex;
 
-use crate::{bound_dialer::connect_addrs, litecopy::litecopy};
+use crate::{bound_dialer::connect_addrs, litecopy::litecopy_bidirectional};
 
 static CACHE: OnceLock<Mutex<HashMap<Vec<SocketAddr>, SocketAddr>>> = OnceLock::new();
 
@@ -79,12 +78,6 @@ async fn splice(downstream: TcpPipe, dests: &[SocketAddr]) -> anyhow::Result<()>
     let upstream = connect_addrs(dests)
         .await
         .context("forwarder upstream dial failed")?;
-    let (read_down, write_down) = tokio::io::split(downstream);
-    let (read_up, write_up) = tokio::io::split(upstream);
-    // try_join, not race: a half-close in one direction must not drop the other;
-    // an error in either still short-circuits.
-    (litecopy(read_down, write_up), litecopy(read_up, write_down))
-        .try_join()
-        .await?;
+    litecopy_bidirectional(downstream, upstream).await?;
     Ok(())
 }

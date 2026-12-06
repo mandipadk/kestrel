@@ -7,11 +7,11 @@ use std::{
 use anyctx::AnyCtx;
 use arrayref::array_ref;
 use async_trait::async_trait;
-use chrono::{NaiveDate, NaiveDateTime};
 use geph5_broker_protocol::{NetStatus, puzzle::solve_puzzle};
+use time::{Date, macros::format_description};
 
 use geph5_misc_rpc::client_control::{
-    ConnInfo, ConnectedInfo, ControlProtocol, ControlService, NewsItem, RegistrationProgress,
+    ConnInfo, ControlProtocol, ControlService, NewsItem, RegistrationProgress,
 };
 use nanorpc::{JrpcId, JrpcRequest, JrpcResponse, RpcService, RpcTransport};
 use parking_lot::Mutex;
@@ -21,15 +21,13 @@ use slab::Slab;
 
 use crate::{
     Config, broker::get_net_status, broker_client, client::CtxField, logging::get_json_logs,
-    stats::stat_get_num, traffcount::TRAFF_COUNT, updates::get_update_manifest,
+    session::connected_infos, stats::stat_get_num, traffcount::TRAFF_COUNT,
+    updates::get_update_manifest,
 };
 
 pub struct ControlProtocolImpl {
     pub ctx: AnyCtx<Config>,
 }
-
-pub static CURRENT_CONNECTED_INFOS: CtxField<Mutex<Slab<ConnectedInfo>>> =
-    |_| Mutex::new(Slab::new());
 
 static REGISTRATIONS: LazyLock<Mutex<Slab<RegistrationProgress>>> =
     LazyLock::new(|| Mutex::new(Slab::new()));
@@ -49,13 +47,7 @@ impl ControlProtocol for ControlProtocolImpl {
         if self.ctx.init().dry_run {
             return ConnInfo::Disconnected;
         }
-        let connected_infos = self
-            .ctx
-            .get(CURRENT_CONNECTED_INFOS)
-            .lock()
-            .iter()
-            .map(|(_, info)| info.clone())
-            .collect::<Vec<_>>();
+        let connected_infos = connected_infos(&self.ctx);
         if connected_infos.is_empty() {
             ConnInfo::Connecting
         } else {
@@ -194,13 +186,10 @@ impl ControlProtocol for ControlProtocolImpl {
                 .as_str()
                 .ok_or_else(|| "No or invalid 'date' field in news item".to_string())?;
 
-            let naive_date = NaiveDate::parse_from_str(date_str, "%Y-%m-%d")
+            let naive_date = Date::parse(date_str, format_description!("[year]-[month]-[day]"))
                 .map_err(|_| format!("Invalid date format: {}", date_str))?;
 
-            let naive_dt: NaiveDateTime = naive_date
-                .and_hms_opt(0, 0, 0)
-                .ok_or_else(|| "Unable to create NaiveDateTime from date".to_string())?;
-            let date_unix = naive_dt.and_utc().timestamp() as u64;
+            let date_unix = naive_date.midnight().assume_utc().unix_timestamp() as u64;
 
             let localized = item[&lang]
                 .as_object()

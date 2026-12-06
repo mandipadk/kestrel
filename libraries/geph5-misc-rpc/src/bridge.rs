@@ -20,17 +20,46 @@ pub struct B2eMetadata {
 pub enum ObfsProtocol {
     Sosistab3(String),
     None,
-    ConnTest(Box<Self>),
-    PlainTls(Box<Self>),
-    Sosistab3New(String, Box<Self>),
-    Hex(Box<Self>),
-    Meeklike(String, MeeklikeConfig, Box<Self>),
+    ConnTest(#[serde(deserialize_with = "deserialize_lower")] Box<Self>),
+    PlainTls(#[serde(deserialize_with = "deserialize_lower")] Box<Self>),
+    Sosistab3New(
+        String,
+        #[serde(deserialize_with = "deserialize_lower")] Box<Self>,
+    ),
+    Hex(#[serde(deserialize_with = "deserialize_lower")] Box<Self>),
+    Meeklike(
+        String,
+        MeeklikeConfig,
+        #[serde(deserialize_with = "deserialize_lower")] Box<Self>,
+    ),
     // Append new variants: bridge-to-exit stdcode encodes the variant index.
     /// TLS with a certificate for the hostname advertised to clients as SNI.
     PlainTlsWithSni {
         sni_domain: String,
+        #[serde(deserialize_with = "deserialize_lower")]
         lower: Box<Self>,
     },
+}
+
+// Bound nesting during deserialization, before allocating the next layer.
+const MAX_PROTOCOL_LAYERS: usize = 16;
+
+fn deserialize_lower<'de, D>(deserializer: D) -> Result<Box<ObfsProtocol>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    thread_local! {
+        static DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    DEPTH.with(|depth| {
+        let previous = depth.get();
+        if previous >= MAX_PROTOCOL_LAYERS {
+            return Err(serde::de::Error::custom("too many protocol layers"));
+        }
+        depth.set(previous + 1);
+        let _restore = scopeguard::guard(previous, |value| depth.set(value));
+        Box::deserialize(deserializer)
+    })
 }
 
 /// The RPC protocol that bridges expose, called by the broker.
@@ -43,6 +72,27 @@ pub trait BridgeControlProtocol {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protocol_layer_limit_applies_to_json_and_stdcode() {
+        let mut protocol = ObfsProtocol::None;
+        for _ in 0..MAX_PROTOCOL_LAYERS {
+            protocol = ObfsProtocol::Hex(Box::new(protocol));
+        }
+        let valid = stdcode::serialize(&protocol).unwrap();
+        assert_eq!(
+            stdcode::deserialize::<ObfsProtocol>(&valid).unwrap(),
+            protocol
+        );
+        let extra = ObfsProtocol::Hex(Box::new(protocol));
+        assert!(
+            stdcode::deserialize::<ObfsProtocol>(&stdcode::serialize(&extra).unwrap()).is_err()
+        );
+        assert!(
+            serde_json::from_value::<ObfsProtocol>(serde_json::to_value(extra).unwrap()).is_err()
+        );
+        assert!(stdcode::deserialize::<ObfsProtocol>(&valid).is_ok());
+    }
 
     #[test]
     fn legacy_tls_wire_format_is_preserved() {

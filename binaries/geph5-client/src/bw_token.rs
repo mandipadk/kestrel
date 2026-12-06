@@ -51,11 +51,13 @@ async fn bw_token_refresh_inner(ctx: &AnyCtx<Config>) -> anyhow::Result<()> {
                             let broker =
                                 broker_client(&ctx).map_err(|e| format!("broker_client: {e}"))?;
                             let token = ClientToken::random();
-                            let (blind_token, secret) = token.blind(
-                                &mizaru_bw
-                                    .inner()
-                                    .map_err(|e| format!("mizaru_bw.inner: {e}"))?,
-                            );
+                            let (blind_token, secret) = token
+                                .blind(
+                                    &mizaru_bw
+                                        .inner()
+                                        .map_err(|e| format!("mizaru_bw.inner: {e}"))?,
+                                )
+                                .map_err(|e| format!("blind bandwidth token: {e}"))?;
                             let lele = broker
                                 .get_bw_token(
                                     get_auth_token(&ctx)
@@ -133,7 +135,7 @@ pub async fn bw_token_consume(
 async fn bw_token_consume_inner(
     ctx: &AnyCtx<Config>,
 ) -> anyhow::Result<Option<(ClientToken, SingleUnblindedSignature)>> {
-    let mut txn = ctx.get(DATABASE).begin().await?;
+    let mut txn = ctx.get(DATABASE).begin_with("BEGIN IMMEDIATE").await?;
     if let Some((token_blob, rand_id)) = sqlx::query_as::<_, (Vec<u8>, Vec<u8>)>(
         "SELECT token, rand_id FROM bw_tokens ORDER BY rand_id LIMIT 1",
     )

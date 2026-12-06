@@ -24,7 +24,7 @@ use tunneled_http::TunneledHttpTransport;
 use crate::{
     bound_dialer::BoundTcpDialer,
     client::CtxField,
-    control_prot::CURRENT_CONNECTED_INFOS,
+    session::has_connected_sessions,
     timeout::{BROKER_RPC_TIMEOUT, RpcTransportExt},
 };
 
@@ -157,7 +157,7 @@ static BROKER_CLIENT: CtxField<Option<BrokerClient>> = |ctx| {
             tunneled,
             is_connected: std::sync::Arc::new({
                 let ctx = ctx.clone();
-                move || !ctx.get(CURRENT_CONNECTED_INFOS).lock().is_empty()
+                move || has_connected_sessions(&ctx)
             }),
         }))
     })

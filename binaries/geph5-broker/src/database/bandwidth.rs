@@ -1,5 +1,5 @@
 use geph5_broker_protocol::BwConsumptionInfo;
-use mizaru2::ClientToken;
+use mizaru2::{BlindedClientToken, ClientToken, SingleBlindedSignature};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -130,7 +130,11 @@ pub async fn bw_consumption(user_id: i32) -> anyhow::Result<Option<BwConsumption
     }))
 }
 
-pub async fn consume_bw(user_id: i32, mbs: i32) -> anyhow::Result<()> {
+pub async fn issue_bw_token(
+    user_id: i32,
+    mbs: i32,
+    token: &BlindedClientToken,
+) -> anyhow::Result<SingleBlindedSignature> {
     static ACCOUNT_LOCKS: LazyLock<AccountLocks> = LazyLock::new(AccountLocks::default);
     let account = ACCOUNT_LOCKS.account(user_id);
     let _guard = account.lock.lock().await;
@@ -161,8 +165,11 @@ RETURNING mb_used;
         txn.rollback().await?;
         anyhow::bail!("consumed over limit")
     }
+    // Sign only after quota admission. A signing error rolls the charge back
+    // when this transaction is dropped.
+    let signature = crate::BW_MIZARU_SK.blind_sign(token)?;
     txn.commit().await?;
-    Ok(())
+    Ok(signature)
 }
 
 #[cfg(test)]

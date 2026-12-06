@@ -224,12 +224,11 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand_core::OsRng;
     use x25519_dalek::EphemeralSecret;
 
     #[test]
     fn test_state_encryption_decryption() {
-        let secret = EphemeralSecret::random_from_rng(OsRng);
+        let secret = EphemeralSecret::random();
         let shared_secret = x25519_dalek::PublicKey::from(&secret).as_bytes().to_vec();
 
         let mut state = State::new(
@@ -261,7 +260,7 @@ mod tests {
 
     #[test]
     fn test_state_encrypt_decrypt_multiple() {
-        let secret = EphemeralSecret::random_from_rng(OsRng);
+        let secret = EphemeralSecret::random();
         let shared_secret = x25519_dalek::PublicKey::from(&secret).as_bytes().to_vec();
 
         let mut state = State::new(&shared_secret, false, ObfsParams::default());

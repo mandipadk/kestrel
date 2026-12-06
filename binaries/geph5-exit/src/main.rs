@@ -2,8 +2,9 @@ mod bw_accounting;
 mod dns;
 mod ipv6;
 mod kestrel;
+#[cfg(target_env = "musl")]
+mod jemalloc_profile;
 mod session;
-mod tasklimit;
 
 use clap::Parser;
 use ed25519_dalek::SigningKey;
@@ -14,14 +15,10 @@ use listen::listen_main;
 use once_cell::sync::{Lazy, OnceCell};
 use rand::Rng;
 use serde::Deserialize;
-use serde_with::{DisplayFromStr, serde_as};
 use std::{
     net::{IpAddr, SocketAddr},
     path::PathBuf,
-    process,
     str::FromStr,
-    thread,
-    time::Duration,
 };
 use tracing_subscriber::{layer::SubscriberExt as _, util::SubscriberInitExt as _};
 
@@ -41,49 +38,11 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 use crate::ratelimit::update_load_loop;
 use geph5_broker_protocol::{AccountLevel, ExitCategory, ExitMetadata};
-use session::RATE_LIMITER_CACHE;
-
-fn read_status_kb(field: &str) -> Option<u64> {
-    let contents = std::fs::read_to_string("/proc/self/status").ok()?;
-    for line in contents.lines() {
-        if let Some(rest) = line.strip_prefix(field) {
-            return rest
-                .split_whitespace()
-                .next()
-                .and_then(|val| val.parse::<u64>().ok());
-        }
-    }
-    None
-}
-
-fn instrumentation_report_loop() {
-    tracing::info!(
-        pid = process::id(),
-        picomux_stream_size = std::mem::size_of::<picomux::Stream>(),
-        sosistab_over_stream_size =
-            std::mem::size_of::<sillad_sosistab3::SosistabPipe<picomux::Stream>>(),
-        "instrumentation type sizes"
-    );
-    loop {
-        thread::sleep(Duration::from_secs(60));
-        let sosistab_stats = sillad_sosistab3::listener::global_listener_stats();
-        tracing::info!(
-            vmrss_kb = read_status_kb("VmRSS:"),
-            vmswap_kb = read_status_kb("VmSwap:"),
-            rate_limiter_entries = RATE_LIMITER_CACHE.entry_count(),
-            sosistab_listeners = sosistab_stats.live_listeners,
-            sosistab_queue_slots = sosistab_stats.queue_slots,
-            sosistab_queue_payload_bytes = sosistab_stats.queue_payload_bytes,
-            "instrumentation snapshot"
-        );
-    }
-}
 
 /// The global config file.
 static CONFIG_FILE: OnceCell<ConfigFile> = OnceCell::new();
 
 /// This struct defines the structure of our configuration file
-#[serde_as]
 #[derive(Deserialize)]
 struct ConfigFile {
     signing_secret: PathBuf,
@@ -122,10 +81,6 @@ struct ConfigFile {
     #[serde(default = "default_free_tcp_port_whitelist")]
     free_tcp_port_whitelist: Vec<u16>,
 
-    #[serde(default = "default_task_limit")]
-    task_limit: usize,
-
-    #[serde_as(as = "DisplayFromStr")]
     #[serde(default)]
     ipv6_subnet: Ipv6Net,
 
@@ -237,10 +192,6 @@ fn default_plus_ratelimit() -> u32 {
 
 fn default_total_ratelimit() -> u32 {
     125000
-}
-
-fn default_task_limit() -> usize {
-    1_000_000
 }
 
 fn default_free_port_whitelist() -> Vec<u16> {
@@ -379,7 +330,7 @@ fn main() -> anyhow::Result<()> {
     std::thread::spawn(update_load_loop);
     tracing::info!("**** START GEPH EXIT ****");
     let args = CliArgs::parse();
-    let config: ConfigFile = serde_yaml::from_slice(&std::fs::read(args.config)?)?;
+    let config: ConfigFile = serde_saphyr::from_slice(&std::fs::read(args.config)?)?;
     config.dns_udp_server()?;
 
     if config.broker.is_none() && config.kestrel_devices.is_none() {
@@ -389,7 +340,8 @@ fn main() -> anyhow::Result<()> {
     }
     CONFIG_FILE.set(config).ok().unwrap();
 
-    std::thread::spawn(instrumentation_report_loop);
+    #[cfg(target_env = "musl")]
+    jemalloc_profile::start()?;
     geph5_rt::block_on(listen_main())
 }
 
@@ -401,7 +353,7 @@ mod tests {
     fn udp_dns_is_opt_in_and_requires_a_server() {
         let base = "signing_secret: /tmp/test\nc2e_listen: 0.0.0.0:9002\nb2e_listen: 0.0.0.0:9003\ncountry: JP\ncity: Tokyo\n";
         let parse =
-            |extra: &str| serde_yaml::from_str::<ConfigFile>(&format!("{base}{extra}")).unwrap();
+            |extra: &str| serde_saphyr::from_str::<ConfigFile>(&format!("{base}{extra}")).unwrap();
         assert_eq!(parse("").dns_udp_server().unwrap(), None);
         assert_eq!(
             parse("udp_dns_server: 1.1.1.1:53\n")
@@ -434,7 +386,7 @@ country: US
 city: NYC
 "#
         );
-        serde_yaml::from_str::<ConfigFile>(&yaml).unwrap().ip_addr
+        serde_saphyr::from_str::<ConfigFile>(&yaml).unwrap().ip_addr
     }
 
     #[test]

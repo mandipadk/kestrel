@@ -57,7 +57,7 @@ async fn get_update_manifest_inner(base_url: &str) -> anyhow::Result<serde_json:
         .map_err(|_| anyhow::anyhow!("Signature verification failed"))?;
 
     // Parse the YAML after verification
-    let val: serde_json::Value = serde_yaml::from_slice(&yaml_bytes)?;
+    let val: serde_json::Value = serde_saphyr::from_slice(&yaml_bytes)?;
 
     Ok(val)
 }

@@ -14,32 +14,19 @@ use thiserror::Error;
 const KEY_COUNT: usize = 65536;
 const KEY_BITS: usize = 2048;
 
-// Preserve the RNG traits required by the public blind-rsa-signatures 0.15
-// types while sourcing randomness from rand 0.9.
-struct CryptoRng;
+// Mizaru uses SHA-256 PSS without salt or a message prefix.
+pub type RsaPublicKey = brs::PublicKey<brs::Sha256, brs::PSSZero, brs::Deterministic>;
+type RsaSecretKey = brs::SecretKey<brs::Sha256, brs::PSSZero, brs::Deterministic>;
+type RsaKeyPair = brs::KeyPair<brs::Sha256, brs::PSSZero, brs::Deterministic>;
 
-impl brs::reexports::rand::CryptoRng for CryptoRng {}
-
-impl brs::reexports::rand::RngCore for CryptoRng {
-    fn next_u32(&mut self) -> u32 {
-        rand::RngCore::next_u32(&mut rand::rng())
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        rand::RngCore::next_u64(&mut rand::rng())
-    }
-
-    fn fill_bytes(&mut self, dest: &mut [u8]) {
-        rand::RngCore::fill_bytes(&mut rand::rng(), dest);
-    }
-
-    fn try_fill_bytes(
-        &mut self,
-        dest: &mut [u8],
-    ) -> std::result::Result<(), brs::reexports::rand::Error> {
-        self.fill_bytes(dest);
-        Ok(())
-    }
+fn merkle_key_der(key: &RsaSecretKey) -> Vec<u8> {
+    // Existing Merkle roots commit to PKCS#1, while the broker distributes SPKI.
+    key.as_ref()
+        .to_public_key()
+        .to_pkcs1_der()
+        .unwrap()
+        .as_bytes()
+        .to_vec()
 }
 
 #[derive(Debug, Error)]
@@ -75,17 +62,19 @@ pub struct SecretKey {
 impl SecretKey {
     pub fn generate(name: &str) -> Self {
         let count = AtomicUsize::new(1);
-        let rsa_keys: Vec<brs::SecretKey> = (0..KEY_COUNT)
+        let rsa_keys: Vec<RsaSecretKey> = (0..KEY_COUNT)
             .into_par_iter()
             .map(|_| {
                 let c = count.fetch_add(1, Ordering::Relaxed);
                 eprintln!("generating {name} {c}/{KEY_COUNT}");
-                brs::KeyPair::generate(&mut CryptoRng, KEY_BITS).unwrap().sk
+                RsaKeyPair::generate(&mut brs::DefaultRng, KEY_BITS)
+                    .unwrap()
+                    .sk
             })
             .collect();
         let merkle_first: Vec<blake3::Hash> = rsa_keys
             .iter()
-            .map(|v| blake3::hash(v.to_public_key().to_pkcs1_der().unwrap().as_bytes()))
+            .map(|v| blake3::hash(&merkle_key_der(v)))
             .collect();
         let mut merkle_tree = vec![merkle_first];
         while merkle_tree.last().unwrap().len() > 1 {
@@ -102,22 +91,15 @@ impl SecretKey {
     }
 
     /// Blind‑signs a message with the given epoch key.
-    pub fn blind_sign(&self, epoch: u16, blinded: &BlindedClientToken) -> BlindedSignature {
-        let mut rng = CryptoRng;
+    pub fn blind_sign(&self, epoch: u16, blinded: &BlindedClientToken) -> Result<BlindedSignature> {
         let key = self.get_subkey(epoch);
-        let bare_sig = key
-            .blind_sign(
-                &mut rng,
-                &blinded.0,
-                &brs::Options::new(brs::Hash::Sha256, true, 32),
-            )
-            .expect("blind signature failed");
-        BlindedSignature {
+        let bare_sig = key.blind_sign(&blinded.0)?;
+        Ok(BlindedSignature {
             epoch,
-            used_key: key.to_public_key().to_pkcs1_der().unwrap().into_vec(),
+            used_key: merkle_key_der(&key),
             merkle_branch: self.merkle_branch(epoch),
             blinded_sig: bare_sig.to_vec(),
-        }
+        })
     }
 
     fn merkle_branch(&self, idx: u16) -> Vec<blake3::Hash> {
@@ -141,8 +123,8 @@ impl SecretKey {
         PublicKey(self.merkle_tree.last().unwrap()[0])
     }
 
-    pub fn get_subkey(&self, epoch: u16) -> brs::SecretKey {
-        brs::SecretKey::from_der(&self.rsa_keys_der[epoch as usize]).unwrap()
+    pub fn get_subkey(&self, epoch: u16) -> RsaSecretKey {
+        RsaSecretKey::from_der(&self.rsa_keys_der[epoch as usize]).unwrap()
     }
 }
 
@@ -155,16 +137,14 @@ pub struct BlindedSignature {
 }
 
 impl BlindedSignature {
-    pub fn unblind(self, secret: &brs::Secret, msg: ClientToken) -> Result<UnblindedSignature> {
-        let pk = brs::PublicKey::from_der(&self.used_key)?;
+    pub fn unblind(
+        self,
+        secret: &brs::BlindingResult,
+        msg: ClientToken,
+    ) -> Result<UnblindedSignature> {
+        let pk = RsaPublicKey::from_der(&self.used_key)?;
         let blind_sig = brs::BlindSignature::new(self.blinded_sig.clone());
-        let unblinded = pk.finalize(
-            &blind_sig,
-            secret,
-            None,
-            msg.0,
-            &brs::Options::new(brs::Hash::Sha256, true, 32),
-        )?;
+        let unblinded = pk.finalize(&blind_sig, secret, msg.0)?;
         Ok(UnblindedSignature {
             epoch: self.epoch,
             used_key: self.used_key,
@@ -199,16 +179,14 @@ impl PublicKey {
     pub fn blind_verify(&self, unblinded: ClientToken, sig: &UnblindedSignature) -> Result<()> {
         self.verify_member(sig.epoch, &sig.used_key, &sig.merkle_branch)?;
         let signature = brs::Signature::new(sig.unblinded_sig.clone());
-        signature.verify(
-            &brs::PublicKey::from_der(&sig.used_key)?,
-            None,
-            unblinded.0,
-            &brs::Options::new(brs::Hash::Sha256, true, 32),
-        )?;
+        RsaPublicKey::from_der(&sig.used_key)?.verify(&signature, None, unblinded.0)?;
         Ok(())
     }
 
     pub fn verify_member(&self, epoch: u16, subkey: &[u8], branch: &[blake3::Hash]) -> Result<()> {
+        if branch.len() != KEY_COUNT.ilog2() as usize {
+            return Err(Error::InvalidMerkleProof);
+        }
         let mut acc = blake3::hash(subkey);
         for (i, h) in branch.iter().enumerate() {
             acc = if epoch >> i & 1 == 0 {
@@ -236,43 +214,31 @@ impl SingleSecretKey {
     /// Generates a single RSA keypair.
     pub fn generate(name: &str) -> Self {
         eprintln!("generating single keypair for {name}");
-        let kp = brs::KeyPair::generate(&mut CryptoRng, KEY_BITS).unwrap();
+        let kp = RsaKeyPair::generate(&mut brs::DefaultRng, KEY_BITS).unwrap();
         Self {
             rsa_key_der: kp.sk.to_der().unwrap(),
         }
     }
 
     /// Returns the underlying RSA secret key.
-    pub fn get_key(&self) -> brs::SecretKey {
-        brs::SecretKey::from_der(&self.rsa_key_der).unwrap()
+    pub fn get_key(&self) -> RsaSecretKey {
+        RsaSecretKey::from_der(&self.rsa_key_der).unwrap()
     }
 
     /// Converts this secret key to its matching public key.
     pub fn to_public_key(&self) -> SinglePublicKey {
-        let pk_der = self
-            .get_key()
-            .to_public_key()
-            .to_pkcs1_der()
-            .unwrap()
-            .into_vec();
+        let pk_der = merkle_key_der(&self.get_key());
         SinglePublicKey(pk_der)
     }
 
     /// Blind‑signs a blinded token.
-    pub fn blind_sign(&self, blinded: &BlindedClientToken) -> SingleBlindedSignature {
-        let mut rng = CryptoRng;
+    pub fn blind_sign(&self, blinded: &BlindedClientToken) -> Result<SingleBlindedSignature> {
         let key = self.get_key();
-        let bare_sig = key
-            .blind_sign(
-                &mut rng,
-                &blinded.0,
-                &brs::Options::new(brs::Hash::Sha256, true, 32),
-            )
-            .expect("blind signature failed");
-        SingleBlindedSignature {
-            used_key: key.to_public_key().to_pkcs1_der().unwrap().into_vec(),
+        let bare_sig = key.blind_sign(&blinded.0)?;
+        Ok(SingleBlindedSignature {
+            used_key: merkle_key_der(&key),
             blinded_sig: bare_sig.to_vec(),
-        }
+        })
     }
 }
 
@@ -287,20 +253,15 @@ impl SinglePublicKey {
         unblinded: ClientToken,
         sig: &SingleUnblindedSignature,
     ) -> Result<()> {
-        let pk = brs::PublicKey::from_der(&self.0)?;
+        let pk = RsaPublicKey::from_der(&self.0)?;
         let signature = brs::Signature::new(sig.unblinded_sig.clone());
-        signature.verify(
-            &pk,
-            None,
-            unblinded.0,
-            &brs::Options::new(brs::Hash::Sha256, true, 32),
-        )?;
+        pk.verify(&signature, None, unblinded.0)?;
         Ok(())
     }
 
     /// Obtains the inner key.
-    pub fn inner(&self) -> Result<brs::PublicKey> {
-        Ok(brs::PublicKey::from_der(&self.0)?)
+    pub fn inner(&self) -> Result<RsaPublicKey> {
+        Ok(RsaPublicKey::from_der(&self.0)?)
     }
 
     /// DER‑encoded bytes of the RSA public key.
@@ -325,18 +286,12 @@ impl SingleBlindedSignature {
     /// Unblinds the signature, given the unblinding factor.
     pub fn unblind(
         self,
-        secret: &brs::Secret,
+        secret: &brs::BlindingResult,
         msg: ClientToken,
     ) -> Result<SingleUnblindedSignature> {
-        let pk = brs::PublicKey::from_der(&self.used_key)?;
+        let pk = RsaPublicKey::from_der(&self.used_key)?;
         let blind_sig = brs::BlindSignature::new(self.blinded_sig.clone());
-        let unblinded = pk.finalize(
-            &blind_sig,
-            secret,
-            None,
-            msg.0,
-            &brs::Options::new(brs::Hash::Sha256, true, 32),
-        )?;
+        let unblinded = pk.finalize(&blind_sig, secret, msg.0)?;
         Ok(SingleUnblindedSignature {
             unblinded_sig: unblinded.to_vec(),
         })
@@ -366,16 +321,9 @@ impl ClientToken {
         &self.0
     }
 
-    pub fn blind(self, subkey: &brs::PublicKey) -> (BlindedClientToken, brs::Secret) {
-        let res = subkey
-            .blind(
-                &mut CryptoRng,
-                self.0,
-                false,
-                &brs::Options::new(brs::Hash::Sha256, true, 32),
-            )
-            .unwrap();
-        (BlindedClientToken(res.blind_msg.0), res.secret)
+    pub fn blind(self, subkey: &RsaPublicKey) -> Result<(BlindedClientToken, brs::BlindingResult)> {
+        let result = subkey.blind(&mut brs::DefaultRng, self.0)?;
+        Ok((BlindedClientToken(result.blind_message.0.clone()), result))
     }
 }
 
@@ -393,6 +341,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn verifies_persisted_legacy_bandwidth_token() {
+        // Public PKCS#1 DER and a stdcode token issued using blind-rsa-signatures 0.15.2.
+        let mut lines = include_str!("../tests/fixtures/mizaru-0.15-bandwidth-token.txt").lines();
+        let key = SinglePublicKey::from_der(&hex::decode(lines.next().unwrap()).unwrap());
+        let (token, signature) =
+            stdcode::deserialize(&hex::decode(lines.next().unwrap()).unwrap()).unwrap();
+        key.blind_verify(token, &signature).unwrap();
+    }
+
+    #[test]
     fn test_generate_secret_key() {
         let sk = SecretKey::generate("test_generate_secret_key");
         assert_eq!(sk.rsa_keys_der.len(), KEY_COUNT);
@@ -400,12 +358,33 @@ mod tests {
 
     #[test]
     fn test_blind_sign() {
-        let sk = SecretKey::generate("test_blind_sign");
+        // Exercise a full-depth branch with one test key instead of generating 65,536 keys.
+        let key = SingleSecretKey::generate("test_blind_sign");
+        let mut hash = blake3::hash(key.to_public_key().to_der());
+        let mut levels = Vec::new();
+        for _ in 0..KEY_COUNT.ilog2() {
+            levels.push(vec![hash, hash]);
+            hash = blake3::keyed_hash(hash.as_bytes(), hash.as_bytes());
+        }
+        levels.push(vec![hash]);
+        let sk = SecretKey {
+            rsa_keys_der: Arc::new(vec![key.rsa_key_der]),
+            merkle_tree: Arc::new(levels),
+        };
+        assert!(sk.blind_sign(0, &BlindedClientToken(Vec::new())).is_err());
         let token = ClientToken::random();
-        let (blinded, secret) = token.blind(&sk.get_subkey(0).public_key().unwrap());
-        let bsig = sk.blind_sign(0, &blinded);
+        let (blinded, secret) = token
+            .blind(&sk.get_subkey(0).public_key().unwrap())
+            .unwrap();
+        let bsig = sk.blind_sign(0, &blinded).unwrap();
         let usig = bsig.clone().unblind(&secret, token).unwrap();
         sk.to_public_key().blind_verify(token, &usig).unwrap();
+        let mut bad_proof = usig.clone();
+        bad_proof.merkle_branch.push(hash);
+        assert!(matches!(
+            sk.to_public_key().blind_verify(token, &bad_proof),
+            Err(Error::InvalidMerkleProof)
+        ));
         assert_eq!(bsig.blinded_sig.len(), KEY_BITS / 8);
     }
 
@@ -413,14 +392,15 @@ mod tests {
     fn test_generate_single_secret_key() {
         let sk = SingleSecretKey::generate("test_generate_single_secret_key");
         assert!(!sk.rsa_key_der.is_empty());
+        assert!(sk.blind_sign(&BlindedClientToken(Vec::new())).is_err());
     }
 
     #[test]
     fn test_single_blind_sign_and_verify() {
         let sk = SingleSecretKey::generate("test_single_blind_sign_and_verify");
         let token = ClientToken::random();
-        let (blinded, secret) = token.blind(&sk.get_key().public_key().unwrap());
-        let bsig = sk.blind_sign(&blinded);
+        let (blinded, secret) = token.blind(&sk.get_key().public_key().unwrap()).unwrap();
+        let bsig = sk.blind_sign(&blinded).unwrap();
         let usig = bsig.clone().unblind(&secret, token).unwrap();
         sk.to_public_key().blind_verify(token, &usig).unwrap();
         assert_eq!(bsig.blinded_sig.len(), KEY_BITS / 8);

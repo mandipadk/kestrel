@@ -50,6 +50,7 @@ pub struct ExitHello {
     /// The inner message of the ExitHello
     pub inner: ExitHelloInner,
     /// A signature to ensure the authenticity of the ExitHello, computed over the stdcode of (responding_to, inner)
+    #[serde(with = "geph5_broker_protocol::signature_bytes")]
     pub signature: ed25519_dalek::Signature,
 }
 

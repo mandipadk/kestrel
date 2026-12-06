@@ -2,7 +2,7 @@ use anyctx::AnyCtx;
 use futures_concurrency::future::TryJoin;
 use sillad::listener::Listener;
 
-use crate::{Config, litecopy::litecopy, session::open_conn};
+use crate::{Config, litecopy::litecopy_bidirectional, session::open_conn};
 
 pub async fn port_forward(ctx: &AnyCtx<Config>) -> anyhow::Result<()> {
     // Owns the per-connection forwarders so they are cancelled when this future
@@ -32,16 +32,7 @@ pub async fn port_forward(ctx: &AnyCtx<Config>) -> anyhow::Result<()> {
                         connect = display(&fwd.connect),
                         "started port forward"
                     );
-                    let (read_listened, write_listened) = tokio::io::split(listened);
-                    let (read_connected, write_connected) = tokio::io::split(connected);
-                    // try_join, not race: a half-close in one direction must not
-                    // drop the other; an error in either still short-circuits.
-                    (
-                        litecopy(read_listened, write_connected),
-                        litecopy(read_connected, write_listened),
-                    )
-                        .try_join()
-                        .await?;
+                    litecopy_bidirectional(listened, connected).await?;
                     anyhow::Ok(())
                 }));
             }

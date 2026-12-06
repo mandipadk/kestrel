@@ -1,46 +1,105 @@
-use std::io;
+use std::{fmt, io, time::Instant};
 
 use async_trait::async_trait;
 use sillad::{Pipe, dialer::Dialer};
 
-pub fn logged<D: Dialer>(
-    name: &'static str,
-    route_subtree_json: String,
-    inner: D,
-) -> LoggedDialer<D> {
-    LoggedDialer {
-        name,
-        route_subtree_json,
-        inner,
+/// Preserves the deepest dial stage that failed so branch-level logging can
+/// report one concise failure instead of cascading duplicate lines per layer.
+#[derive(Debug)]
+struct StageError {
+    stage: &'static str,
+    source: io::Error,
+}
+
+impl fmt::Display for StageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.source)
     }
 }
 
-pub struct LoggedDialer<D: Dialer> {
-    name: &'static str,
-    route_subtree_json: String,
+impl std::error::Error for StageError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+pub fn tagged_stage<D: Dialer>(stage: &'static str, inner: D) -> StageDialer<D> {
+    StageDialer { stage, inner }
+}
+
+pub struct StageDialer<D: Dialer> {
+    stage: &'static str,
     inner: D,
 }
 
 #[async_trait]
-impl<D: Dialer> Dialer for LoggedDialer<D> {
+impl<D: Dialer> Dialer for StageDialer<D> {
     type P = D::P;
 
     async fn dial(&self) -> io::Result<Self::P> {
+        self.inner.dial().await.map_err(|err| {
+            if err
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<StageError>())
+                .is_some()
+            {
+                err
+            } else {
+                io::Error::new(
+                    err.kind(),
+                    StageError {
+                        stage: self.stage,
+                        source: err,
+                    },
+                )
+            }
+        })
+    }
+}
+
+pub fn logged_branch<D: Dialer>(branch: String, inner: D) -> BranchLoggedDialer<D> {
+    BranchLoggedDialer { branch, inner }
+}
+
+pub struct BranchLoggedDialer<D: Dialer> {
+    branch: String,
+    inner: D,
+}
+
+fn extract_stage_error(err: &io::Error) -> (&'static str, String) {
+    if let Some(stage_err) = err.get_ref().and_then(|e| e.downcast_ref::<StageError>()) {
+        return (stage_err.stage, stage_err.source.to_string());
+    }
+    if err.kind() == io::ErrorKind::TimedOut {
+        return ("timeout", err.to_string());
+    }
+    ("dial", err.to_string())
+}
+
+#[async_trait]
+impl<D: Dialer> Dialer for BranchLoggedDialer<D> {
+    type P = D::P;
+
+    async fn dial(&self) -> io::Result<Self::P> {
+        let start = Instant::now();
         match self.inner.dial().await {
             Ok(pipe) => {
                 tracing::debug!(
-                    stage = self.name,
+                    branch = %self.branch,
                     remote_addr = pipe.remote_addr(),
-                    "dial stage succeeded"
+                    elapsed_ms = start.elapsed().as_millis(),
+                    "dial branch won"
                 );
                 Ok(pipe)
             }
             Err(err) => {
+                let (stage, msg) = extract_stage_error(&err);
                 tracing::debug!(
-                    stage = self.name,
-                    route_subtree = %self.route_subtree_json,
-                    err = debug(&err),
-                    "dial stage failed"
+                    branch = %self.branch,
+                    stage,
+                    elapsed_ms = start.elapsed().as_millis(),
+                    err = %msg,
+                    "dial branch failed"
                 );
                 Err(err)
             }
@@ -165,75 +224,14 @@ mod tests {
     }
 
     #[test]
-    fn logged_dialer_logs_success() {
+    fn branch_logged_dialer_logs_single_win() {
         let (logs, result) = capture_logs(|| {
-            let dialer = logged(
-                "tcp",
-                r#"{"tcp":"127.0.0.1:9000"}"#.to_string(),
-                OkDialer {
-                    remote_addr: Some("127.0.0.1:9000"),
-                },
-            );
-            geph5_rt::block_on(async move { dialer.dial().await })
-        });
-
-        assert!(result.is_ok());
-        assert!(logs.contains("dial stage succeeded"));
-        assert!(logs.contains("tcp"));
-        assert!(logs.contains("127.0.0.1:9000"));
-    }
-
-    #[test]
-    fn logged_dialer_logs_failure() {
-        let (logs, result) = capture_logs(|| {
-            let dialer = logged(
-                "tls",
-                r#"{"plain_tls":{"lower":"..."}}"#.to_string(),
-                ErrDialer,
-            );
-            geph5_rt::block_on(async move { dialer.dial().await })
-        });
-
-        assert!(result.is_err());
-        assert!(logs.contains("dial stage failed"));
-        assert!(logs.contains("tls"));
-        assert!(logs.contains(r#"{"plain_tls":{"lower":"..."}}"#));
-        assert!(logs.contains("boom"));
-    }
-
-    #[test]
-    fn nested_logged_dialers_cascade_failures() {
-        let (logs, result) = capture_logs(|| {
-            let dialer = logged(
-                "overall",
-                r#"{"overall":true}"#.to_string(),
-                logged(
+            let dialer = logged_branch(
+                "sosistab3/127.0.0.1:9000".into(),
+                tagged_stage(
                     "sosistab3",
-                    r#"{"sosistab3":{"lower":"..."}}"#.to_string(),
-                    logged("tcp", r#"{"tcp":"127.0.0.1:9000"}"#.to_string(), ErrDialer),
-                ),
-            );
-            geph5_rt::block_on(async move { dialer.dial().await })
-        });
-
-        assert!(result.is_err());
-        assert!(logs.contains("tcp"));
-        assert!(logs.contains("sosistab3"));
-        assert!(logs.contains("overall"));
-    }
-
-    #[test]
-    fn nested_logged_dialers_log_layered_success() {
-        let (logs, result) = capture_logs(|| {
-            let dialer = logged(
-                "overall",
-                r#"{"overall":true}"#.to_string(),
-                logged(
-                    "sosistab3",
-                    r#"{"sosistab3":{"lower":"..."}}"#.to_string(),
-                    logged(
+                    tagged_stage(
                         "tcp",
-                        r#"{"tcp":"127.0.0.1:9000"}"#.to_string(),
                         OkDialer {
                             remote_addr: Some("127.0.0.1:9000"),
                         },
@@ -244,8 +242,24 @@ mod tests {
         });
 
         assert!(result.is_ok());
-        assert!(logs.contains("tcp"));
-        assert!(logs.contains("sosistab3"));
-        assert!(logs.contains("overall"));
+        assert_eq!(logs.matches("dial branch won").count(), 1);
+        assert!(logs.contains("sosistab3/127.0.0.1:9000"));
+    }
+
+    #[test]
+    fn nested_stage_failures_log_once_with_root_stage() {
+        let (logs, result) = capture_logs(|| {
+            let dialer = logged_branch(
+                "sosistab3/127.0.0.1:9000".into(),
+                tagged_stage("sosistab3", tagged_stage("tcp", ErrDialer)),
+            );
+            geph5_rt::block_on(async move { dialer.dial().await })
+        });
+
+        assert!(result.is_err());
+        assert_eq!(logs.matches("dial branch failed").count(), 1);
+        assert!(logs.contains("stage=\"tcp\"") || logs.contains("stage=tcp"));
+        assert!(logs.contains("sosistab3/127.0.0.1:9000"));
+        assert!(logs.contains("boom"));
     }
 }

@@ -23,7 +23,7 @@ impl<D: Dialer> Dialer for SosistabDialer<D> {
     async fn dial(&self) -> std::io::Result<Self::P> {
         let mut lower = self.inner.dial().await?;
         // send the upstream handshake
-        let eph_sk = x25519_dalek::EphemeralSecret::random_from_rng(rand_core::OsRng);
+        let eph_sk = x25519_dalek::EphemeralSecret::random();
         let eph_pk: x25519_dalek::PublicKey = (&eph_sk).into();
         // we generate a whole lot of random padding
         let padding_len: u64 = rand::rng().random_range(0..=1024);

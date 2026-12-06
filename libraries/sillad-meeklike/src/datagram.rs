@@ -1,5 +1,5 @@
 use std::{
-    sync::{Arc, atomic::AtomicUsize},
+    sync::{Arc, OnceLock, atomic::AtomicUsize},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -8,17 +8,28 @@ use base64::{Engine, prelude::BASE64_STANDARD};
 use bytes::Bytes;
 use dashmap::DashMap;
 use geph5_rt::{Task, TimeoutExt, spawn};
-use http_body_util::BodyExt;
+use http_body_util::{BodyExt, Limited};
 use hyper::{Method, Request, Response, StatusCode, body::Incoming, service::service_fn};
 use hyper_util::rt::TokioIo;
 use rand::Rng;
-use sillad::{dialer::Dialer, listener::Listener};
+use sillad::{Pipe, dialer::Dialer, listener::Listener};
 use stdcode::StdcodeSerializeExt;
 
 use crate::{
     MeeklikeConfig,
     crypto::{Datagram, PresharedSecret},
 };
+
+// One HTTP body carries a single encrypted datagram, optionally base64 encoded.
+const MAX_HTTP_BODY: usize = 1024 * 1024;
+
+async fn read_datagram_body(body: Incoming) -> anyhow::Result<Bytes> {
+    Limited::new(body, MAX_HTTP_BODY)
+        .collect()
+        .await
+        .map(|body| body.to_bytes())
+        .map_err(anyhow::Error::from_boxed)
+}
 
 /// An unreliable datagram connection.
 pub struct DgConnection {
@@ -41,6 +52,7 @@ impl DgConnection {
         secret: Arc<PresharedSecret>,
         stream_id: u128,
         inner: Arc<D>,
+        peer: Arc<OnceLock<String>>,
     ) -> Self {
         let (send_up, recv_up) = async_channel::bounded(1000);
         let (send_dn, recv_dn) = async_channel::bounded(1000);
@@ -50,6 +62,7 @@ impl DgConnection {
                 stream_id,
                 cfg,
                 inner.clone(),
+                peer.clone(),
                 recv_up.clone(),
                 send_dn.clone(),
             ))
@@ -78,6 +91,7 @@ async fn dg_client_backhaul<D: Dialer>(
     cfg: MeeklikeConfig,
 
     inner: Arc<D>,
+    peer: Arc<OnceLock<String>>,
     recv_up: Receiver<Bytes>,
     send_dn: Sender<Bytes>,
 ) -> anyhow::Result<()> {
@@ -118,6 +132,11 @@ async fn dg_client_backhaul<D: Dialer>(
                 tracing::debug!(inflight, "inflight decr");
             });
             let lower = inner.dial().await?;
+            let remote_addr = if peer.get().is_none() {
+                lower.remote_addr().map(str::to_owned)
+            } else {
+                None
+            };
             let io = TokioIo::new(lower);
             let (mut sender, conn) =
                 hyper::client::conn::http1::handshake::<_, http_body_util::Full<Bytes>>(io)
@@ -135,7 +154,7 @@ async fn dg_client_backhaul<D: Dialer>(
                 .body(http_body_util::Full::new(Bytes::from(to_send)))
                 .unwrap();
             let resp = sender.send_request(req).await?;
-            let bytes = resp.into_body().collect().await?.to_bytes();
+            let bytes = read_datagram_body(resp.into_body()).await?;
             let bytes = if cfg.base64 {
                 Bytes::from(BASE64_STANDARD.decode(bytes)?)
             } else {
@@ -155,6 +174,9 @@ async fn dg_client_backhaul<D: Dialer>(
                 anyhow::bail!("got a response with the wrong stream ID")
             }
             if !plain.inner.is_empty() {
+                if let Some(addr) = remote_addr {
+                    let _ = peer.set(addr);
+                }
                 send_dn.try_send(plain.inner)?;
                 interval = 0.1;
             } else {
@@ -231,12 +253,7 @@ async fn handle_req(
             .body(http_body_util::Full::new(Bytes::new()))
             .unwrap());
     }
-    let body = req
-        .into_body()
-        .collect()
-        .await
-        .map(|b| b.to_bytes())
-        .unwrap_or_else(|_| Bytes::new());
+    let body = read_datagram_body(req.into_body()).await?;
     let body = if cfg.base64 {
         Bytes::from(BASE64_STANDARD.decode(&body)?)
     } else {

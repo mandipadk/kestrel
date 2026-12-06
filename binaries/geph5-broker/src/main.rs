@@ -185,7 +185,7 @@ async fn async_main() -> anyhow::Result<()> {
 
     // Parse the YAML file into our AppConfig struct
     let config: ConfigFile =
-        serde_yaml::from_str(&config_contents).context("Failed to parse the config file")?;
+        serde_saphyr::from_str(&config_contents).context("Failed to parse the config file")?;
 
     if let Some(statsd_addr) = &config.statsd_addr {
         tracing::info!("statsd endpoint configured at {statsd_addr}");

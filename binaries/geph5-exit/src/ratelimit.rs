@@ -9,7 +9,7 @@ use std::{
 
 use atomic_float::AtomicF32;
 use geph5_broker_protocol::AccountLevel;
-use geph5_rt::{TimeoutExt, pooled_read};
+use geph5_rt::pooled_read;
 use governor::{DefaultDirectRateLimiter, Quota};
 use mizaru2::ClientToken;
 use once_cell::sync::Lazy;
@@ -76,7 +76,6 @@ pub fn update_load_loop() {
 
             std::thread::sleep(Duration::from_millis(100));
         }
-        tracing::info!(load = get_load(), "updated load");
     }
 }
 
@@ -163,14 +162,11 @@ impl RateLimiter {
         if bytes == 0 {
             return;
         }
-        let charged_bytes = bytes;
-        let multiplier = (1.0 / (1.0 - get_load().min(0.999)) - 1.0) / 2.0;
-
-        let rate_limited_bytes = (bytes as f32 * (multiplier.max(1.0))).min(100000.0);
-
         if let Some(inner) = &self.inner {
-            let out_of_bw = self.bw_enabled.load(Ordering::SeqCst)
-                && self.bw_account.consume_bw(charged_bytes) == 0;
+            let multiplier = (1.0 / (1.0 - get_load().min(0.999)) - 1.0) / 2.0;
+            let rate_limited_bytes = (bytes as f32 * multiplier.max(1.0)).min(100000.0);
+            let out_of_bw =
+                self.bw_enabled.load(Ordering::SeqCst) && self.bw_account.consume_bw(bytes) == 0;
             let limiter = if out_of_bw {
                 self.fallback.as_ref().unwrap_or(inner)
             } else {
@@ -198,25 +194,17 @@ impl RateLimiter {
         &self,
         mut read_stream: impl AsyncRead + Unpin,
         mut write_stream: impl AsyncWrite + Unpin,
+        on_activity: impl Fn(),
     ) -> std::io::Result<u64> {
         let mut total_bytes = 0;
 
-        loop {
-            let bts = pooled_read(&mut read_stream, 8192)
-                .timeout(Duration::from_secs(1800))
-                .await
-                .ok_or_else(|| {
-                    std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout in TCP read")
-                })??;
-            match bts {
-                None => break,
-                Some(bts) => {
-                    self.wait(bts.len()).await;
+        while let Some(bts) = pooled_read(&mut read_stream, 8192).await? {
+            on_activity();
+            self.wait(bts.len()).await;
 
-                    write_stream.write_all(&bts).await?;
-                    total_bytes += bts.len() as u64;
-                }
-            }
+            write_stream.write_all(&bts).await?;
+            on_activity();
+            total_bytes += bts.len() as u64;
         }
 
         Ok(total_bytes)

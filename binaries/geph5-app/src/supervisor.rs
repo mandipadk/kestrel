@@ -137,14 +137,14 @@ impl Settings {
 ///
 /// `Config` (from `geph5-misc-rpc`, the engine's lightweight config/RPC crate)
 /// contains externally-tagged enums (`BrokerSource`, `ExitConstraint`).
-/// `serde_yaml` renders those with YAML `!tags`, but the child parses its config
+/// `serde_saphyr` renders those with YAML `!tags`, but the child parses its config
 /// by going YAML -> `serde_json::Value` -> `Config` (see
 /// `geph5-client/src/bin/geph5-client.rs`), where external tags are plain maps.
 /// So we deserialize and serialize through `serde_json::Value` to match, exactly
 /// like gephgui-wry does.
 fn config_from_template() -> anyhow::Result<geph5_misc_rpc::client_config::Config> {
     let template_val: serde_json::Value =
-        serde_yaml::from_str(CONFIG_TEMPLATE).context("bad embedded config template")?;
+        serde_saphyr::from_str(CONFIG_TEMPLATE).context("bad embedded config template")?;
     serde_json::from_value(template_val).context("bad embedded config template")
 }
 
@@ -185,7 +185,7 @@ pub(crate) fn build_tunnel_config(settings: &Settings) -> anyhow::Result<String>
     let cache_tag = blake3::hash(secret.as_bytes()).to_hex();
     cfg.cache = Some(platform::cache_dir().join(format!("db-{cache_tag}")));
     let val = serde_json::to_value(&cfg).context("could not serialize child config")?;
-    serde_yaml::to_string(&val).context("could not serialize child config")
+    serde_saphyr::to_string(&val).context("could not serialize child config")
 }
 
 /// The listen addresses the tunnel engine binds for these proxy settings.
@@ -278,7 +278,7 @@ mod tests {
         };
 
         let yaml = build_tunnel_config(&settings).unwrap();
-        let value: serde_json::Value = serde_yaml::from_str(&yaml).unwrap();
+        let value: serde_json::Value = serde_saphyr::from_str(&yaml).unwrap();
         let config: geph5_misc_rpc::client_config::Config = serde_json::from_value(value).unwrap();
         assert!(!config.allow_lan);
         assert!(config.allow_direct);
@@ -308,7 +308,7 @@ fn build_query_config() -> anyhow::Result<String> {
     // Its own cache; with no secret there is no auth token in it to contend over.
     cfg.cache = Some(platform::cache_dir().join("query-db"));
     let val = serde_json::to_value(&cfg).context("could not serialize query config")?;
-    serde_yaml::to_string(&val).context("could not serialize query config")
+    serde_saphyr::to_string(&val).context("could not serialize query config")
 }
 
 /// Spawn the credentialed tunnel engine using the platform's native launch
