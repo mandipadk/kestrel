@@ -40,8 +40,16 @@ const NONE: usize = usize::MAX;
 /// How long the active exit gets before the others race it.
 const HEAD_START: Duration = Duration::from_millis(1500);
 /// How long a session's exit may take to answer a ping (sent with every new
-/// connection) before the session counts as dead and the device fails over.
+/// connection unless the exit was just heard from) before the session counts
+/// as dead and the device fails over. Stretched on links measured slower.
 pub const PING_TIMEOUT: Duration = Duration::from_secs(3);
+/// An idle session pings its exit this often...
+pub const IDLE_PING: Duration = Duration::from_secs(20);
+/// ...waits this long for each answer...
+pub const IDLE_PING_TIMEOUT: Duration = Duration::from_secs(10);
+/// ...and gives up after this many unanswered in a row, with nothing else
+/// heard from the exit: a dead link is noticed in about a minute.
+pub const IDLE_PING_MISSES: u32 = 3;
 /// The most one attempt (dial and handshake) at one exit may take.
 const ATTEMPT: Duration = Duration::from_secs(10);
 

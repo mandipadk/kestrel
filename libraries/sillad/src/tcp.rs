@@ -109,6 +109,9 @@ impl Listener for TcpListener {
 
 fn set_tcp_options(conn: &tokio::net::TcpStream) -> std::io::Result<()> {
     conn.set_nodelay(true)?;
+    if let Err(err) = set_keepalive(conn) {
+        tracing::debug!(err = debug(err), "could not turn on TCP keepalive");
+    }
 
     // #[cfg(any(target_os = "linux", target_os = "android"))]
     // unsafe {
@@ -126,6 +129,29 @@ fn set_tcp_options(conn: &tokio::net::TcpStream) -> std::io::Result<()> {
     //     }
     // }
     Ok(())
+}
+
+/// Turns on TCP keepalive: a peer that vanished without a word (a device gone
+/// to sleep or off the network) is noticed in about a minute and a half of
+/// silence, 30 s idle then probes 15 s apart, even when nothing is sent.
+pub fn set_keepalive(conn: &tokio::net::TcpStream) -> std::io::Result<()> {
+    let keepalive = socket2::TcpKeepalive::new().with_time(Duration::from_secs(30));
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "windows"
+    ))]
+    let keepalive = keepalive.with_interval(Duration::from_secs(15));
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    ))]
+    let keepalive = keepalive.with_retries(4);
+    socket2::SockRef::from(conn).set_tcp_keepalive(&keepalive)
 }
 
 fn should_retry_accept(err: &std::io::Error) -> bool {
@@ -299,6 +325,26 @@ impl Pipe for TcpPipe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accepted_connections_have_keepalive() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut listener = TcpListener::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+            let addr = listener.local_addr().await;
+            let client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let accepted = listener.accept().await.unwrap();
+            let sock = socket2::SockRef::from(&accepted.0);
+            assert!(sock.keepalive().unwrap());
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            assert_eq!(sock.keepalive_time().unwrap(), Duration::from_secs(30));
+            set_keepalive(&client).unwrap();
+            assert!(socket2::SockRef::from(&client).keepalive().unwrap());
+        });
+    }
 
     #[test]
     fn retry_common_transient_accept_kinds() {

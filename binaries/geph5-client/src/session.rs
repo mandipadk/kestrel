@@ -59,6 +59,9 @@ const ROTATION_INTERVAL_SECS: (u64, u64) = (8 * 60, 12 * 60);
 const ROTATION_RETRY_SECS: (u64, u64) = (60, 120);
 const ACTIVE_DEMAND_WINDOW: Duration = Duration::from_secs(30);
 const TUNNEL_OPEN_TIMEOUT: Duration = Duration::from_secs(30);
+/// When a stream open times out, how long the session's peer gets to show it
+/// is still there before the whole session counts as dead.
+const OPEN_TIMEOUT_PROBE: Duration = Duration::from_secs(10);
 const MIN_QUALITY_SCORE_MS: f64 = 10.0;
 const DEFAULT_QUALITY_SCORE_MS: f64 = 100.0;
 
@@ -647,6 +650,17 @@ impl SessionPool {
     }
 }
 
+impl SessionPool {
+    /// Kestrel: checks every session on exit `idx` is still answering.
+    fn probe_exit(&self, idx: usize) {
+        for s in self.inner.lock().sessions.iter() {
+            if s.kestrel_exit.as_ref().is_some_and(|(i, _)| *i == idx) {
+                s.mux.probe(crate::kestrel_exits::PING_TIMEOUT);
+            }
+        }
+    }
+}
+
 /// Kestrel: the exit in use changed; sessions on the old one close.
 pub(crate) fn exit_switched(ctx: &AnyCtx<Config>) {
     ctx.get(SESSION_POOL).close_off_exit();
@@ -878,12 +892,12 @@ async fn open_tunnel_on_session_with_timeout(
         stat_set_num(ctx, "ping", stats.srtt.as_secs_f64());
     }
 
-    // Kestrel: every new stream sends a ping. The owner's exits answer at
-    // once, so a few seconds without a pong means the exit is gone: the
-    // session dies and the device fails over, rather than after the open
-    // timeout.
+    // Kestrel: every new stream checks the exit is there. Unless it was heard
+    // from in the last second, a ping goes out; the owner's exits answer at
+    // once, so a few seconds of silence means the exit is gone: the session
+    // dies and the device fails over, rather than after the open timeout.
     if session.is_kestrel() {
-        session.mux.ping_now();
+        session.mux.probe(crate::kestrel_exits::PING_TIMEOUT);
     }
 
     let cmd_str = TunnelCommand::Rich(cmd.clone()).to_string();
@@ -902,10 +916,13 @@ async fn open_tunnel_on_session_with_timeout(
     .timeout(timeout)
     .await
     .ok_or_else(|| {
-        session.mux.kill(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "tunnel open timed out",
-        ));
+        // Only this stream failed: the destination may just be slow. The
+        // session dies only if its peer has gone silent too.
+        session.mux.probe(if session.is_kestrel() {
+            crate::kestrel_exits::PING_TIMEOUT
+        } else {
+            OPEN_TIMEOUT_PROBE
+        });
         OpenTunnelError::Transport(anyhow::anyhow!("tunnel open timed out after {timeout:?}"))
     })?
     .map_err(OpenTunnelError::Transport)?;
@@ -1414,6 +1431,11 @@ async fn drive_session(ctx: AnyCtx<Config>, session: Arc<ConnectedSession>) {
             ctx.get(EARLY_DEATHS).record_healthy(session.bridge_addr);
         }
         Some(err) => {
+            // Kestrel: sessions on one exit share its fate; check the others
+            // now instead of waiting for each one's next stream or ping
+            if let Some((idx, _)) = &session.kestrel_exit {
+                pool.probe_exit(*idx);
+            }
             let err_msg = err
                 .map(|e| format!("{e:#}"))
                 .unwrap_or_else(|| "mux closed".to_string());
@@ -1578,15 +1600,22 @@ fn is_unique_local(addr: std::net::Ipv6Addr) -> bool {
 fn start_mux(authed_pipe: impl Pipe, kestrel: bool) -> Arc<PicoMux> {
     let (read, write) = tokio::io::split(authed_pipe);
     let mut mux = PicoMux::new(read, write);
-    mux.set_liveness(LivenessConfig {
-        ping_interval: Duration::from_secs(rand::rng().random_range(120..=180)),
-        // Kestrel: the pings sent with new streams must come back quickly
-        timeout: if kestrel {
-            crate::kestrel_exits::PING_TIMEOUT
-        } else {
-            Duration::from_secs(30)
-        },
-    });
+    if kestrel {
+        // Kestrel: an idle session is checked every ~20 s, and dies after
+        // three unanswered pings in a row with nothing else heard: a dead
+        // link is noticed in about a minute
+        mux.set_liveness_misses(crate::kestrel_exits::IDLE_PING_MISSES);
+        mux.set_liveness(LivenessConfig {
+            ping_interval: crate::kestrel_exits::IDLE_PING
+                .mul_f64(rand::rng().random_range(0.9..=1.1)),
+            timeout: crate::kestrel_exits::IDLE_PING_TIMEOUT,
+        });
+    } else {
+        mux.set_liveness(LivenessConfig {
+            ping_interval: Duration::from_secs(rand::rng().random_range(120..=180)),
+            timeout: Duration::from_secs(30),
+        });
+    }
     mux.set_debloat(true);
     Arc::new(mux)
 }
@@ -1954,46 +1983,85 @@ mod tests {
         assert!(s1.is_active());
     }
 
-    #[tokio::test]
-    async fn open_tunnel_timeout_kills_session_and_triggers_cleanup() {
+    fn test_ctx() -> AnyCtx<Config> {
         let cfg: Config = serde_json::from_value(serde_json::json!({
             "exit_constraint": "auto",
             "dry_run": true,
             "cache": ":memory:"
         }))
         .unwrap();
-        let ctx = AnyCtx::new(cfg);
+        AnyCtx::new(cfg)
+    }
+
+    fn rich_cmd() -> RichTunnelCommand {
+        RichTunnelCommand {
+            protocol: "tcp".to_string(),
+            host: "example.com:443".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_open_timeout_fails_only_that_stream() {
+        let ctx = test_ctx();
         let pool = ctx.get(SESSION_POOL);
 
         let (s1, _peer1) = dummy_session(1, [3; 32], Instant::now());
         pool.insert(s1.clone());
+        let _driver = tokio::spawn(drive_session(ctx.clone(), s1.clone()));
+
+        // `_peer1` answers pings but never accepts the stream: a slow
+        // destination, not a dead session
+        let res =
+            open_tunnel_on_session_with_timeout(&ctx, &s1, &rich_cmd(), Duration::from_millis(50))
+                .await;
+        assert!(matches!(res, Err(OpenTunnelError::Transport(_))));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(s1.mux.is_alive(), "one slow stream killed the whole session");
+        assert!(s1.is_active());
+        assert!(pool.select_session(None, false).is_some());
+    }
+
+    #[tokio::test]
+    async fn an_open_timeout_on_a_silent_peer_kills_the_session() {
+        let ctx = test_ctx();
+        let pool = ctx.get(SESSION_POOL);
+
+        // the peer end is never read or answered: a blackholed session
+        let (a_write, _b_read) = tokio::io::duplex(1 << 16);
+        let (_b_write, a_read) = tokio::io::duplex(1 << 16);
+        let (s1, _unused_peer) = dummy_session(1, [4; 32], Instant::now());
+        let s1 = Arc::new(ConnectedSession {
+            mux: Arc::new(PicoMux::new(a_read, a_write)),
+            id: s1.id,
+            exit_pubkey: s1.exit_pubkey,
+            exit_label: s1.exit_label.clone(),
+            bridge_addr: s1.bridge_addr,
+            connected_info: s1.connected_info.clone(),
+            connected_at: s1.connected_at,
+            accounting: s1.accounting.clone(),
+            uses: Arc::new(SessionUseCounter::new()),
+            pending_opens: AtomicUsize::new(0),
+            latency: Mutex::new(LatencyTracker::default()),
+            state: Mutex::new(SessionState::Active),
+            retire_notify: async_event::Event::new(),
+            kestrel_exit: None,
+        });
+        pool.insert(s1.clone());
         let driver = tokio::spawn(drive_session(ctx.clone(), s1.clone()));
 
-        let cmd = RichTunnelCommand {
-            protocol: "tcp".to_string(),
-            host: "example.com:443".to_string(),
-        };
-        // `_peer1` never accepts or responds, simulating a silently blackholed session.
-        let res = open_tunnel_on_session_with_timeout(
-            &ctx,
-            &s1,
-            &cmd,
-            Duration::from_millis(50),
-        )
-        .await;
+        // nothing heard for over a second, so the probe sends its ping
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let started = Instant::now();
+        let res =
+            open_tunnel_on_session_with_timeout(&ctx, &s1, &rich_cmd(), Duration::from_millis(50))
+                .await;
         assert!(matches!(res, Err(OpenTunnelError::Transport(_))));
-
-        // Session must be marked dead synchronously so callers immediately fail over
-        // and never select it again.
-        assert!(!s1.mux.is_alive());
-        assert!(!s1.is_active());
-        assert!(pool.select_session(None, false).is_none());
-
-        // `drive_session` must wake up and remove the dead session from the pool.
-        tokio::time::timeout(Duration::from_secs(1), driver)
+        tokio::time::timeout(Duration::from_secs(15), driver)
             .await
-            .expect("drive_session should exit promptly after kill")
+            .expect("a silent session was never taken for dead")
             .unwrap();
+        assert!(started.elapsed() >= OPEN_TIMEOUT_PROBE.mul_f64(0.9));
+        assert!(!s1.mux.is_alive());
         assert_eq!(pool.snapshot().total_count, 0);
     }
 

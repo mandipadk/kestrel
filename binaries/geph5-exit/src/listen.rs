@@ -315,10 +315,20 @@ async fn handle_client(mut client: impl Pipe) -> anyhow::Result<()> {
 
     let (client_read, client_write) = tokio::io::split(client);
     let mut mux = PicoMux::new(client_read, client_write);
-    mux.set_liveness(LivenessConfig {
-        ping_interval: Duration::from_secs(1800),
-        timeout: Duration::from_secs(300),
-    });
+    if private {
+        // Kestrel: a device that vanished (sleep, lost network) is noticed
+        // in a few minutes: a ping after each idle minute, three misses
+        mux.set_liveness_misses(3);
+        mux.set_liveness(LivenessConfig {
+            ping_interval: Duration::from_secs(60),
+            timeout: Duration::from_secs(30),
+        });
+    } else {
+        mux.set_liveness(LivenessConfig {
+            ping_interval: Duration::from_secs(1800),
+            timeout: Duration::from_secs(300),
+        });
+    }
     mux.set_debloat(true);
 
     let mut sess_metadata = None;
