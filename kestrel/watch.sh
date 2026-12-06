@@ -5,8 +5,11 @@
 # exit has a disguised address, that path is checked too.
 #
 # Results go to /var/lib/kestrel/reports/watch.jsonl (30 days), which the
-# status page shows as uptime. Ten minutes without an answer is reported to
-# the agent on this work (notify.sh), once per outage, and so is the recovery.
+# status page shows as uptime. Ten minutes without an answer, from the exit or
+# from just one of its paths (direct or disguised), goes on the Problems list
+# of the Kestrel page (notify.sh) until it recovers (watch_alerts.py).
+# On the second exit it also checks that the device list copy from Frankfurt
+# (pull-devices.sh, every minute) has succeeded in the last 10 minutes.
 #   watch.sh            check the other exit(s) once
 set -uo pipefail
 K=$(cd "$(dirname "$0")" && pwd)
@@ -91,32 +94,31 @@ for line in "${OTHERS[@]}"; do
   echo "{\"at\":$NOW,\"from\":\"$HERE\",\"target\":\"$city\",\"direct\":$direct,\"direct_ms\":${direct_ms:-null},\"disguised\":$disguised,\"disguised_ms\":$disguised_ms}" >> "$LOG"
   echo "$city: direct=$direct (${direct_ms:-} ms) disguised=$disguised (${disguised_ms} ms)"
 
-  # down twice in a row (10 minutes): report once; and say when it's back
-  python3 - "$LOG" "$DOWN" "$city" <<'PY'
-import json, subprocess, sys, os
-log, down_file, city = sys.argv[1:]
-rows = [json.loads(l) for l in open(log) if l.strip()]
-mine = [r for r in rows if r["target"] == city][-2:]
-try:
-    down = json.load(open(down_file))
-except Exception:
-    down = {}
-failing = len(mine) == 2 and not any(r["direct"] or r["disguised"] for r in mine)
-if failing and city not in down:
-    down[city] = mine[0]["at"]
-    msg = f"Kestrel exit watch: the {city} exit has not answered a device handshake for 10 minutes. Devices fail over to the other exit."
-    print("REPORT", msg)
-elif not failing and city in down and mine and (mine[-1]["direct"] or mine[-1]["disguised"]):
-    mins = (mine[-1]["at"] - down.pop(city)) // 60
-    msg = f"Kestrel exit watch: the {city} exit answers again (down about {mins} minutes)."
-    print("REPORT", msg)
-else:
-    msg = None
-json.dump(down, open(down_file, "w"))
-PY
+  # two failed checks in a row (10 minutes), of the whole exit or of one
+  # path: report once, and say when it's back
+  python3 "$K/watch_alerts.py" "$LOG" "$DOWN" "$city"
 done > "$WORK/out.txt" 2>&1
 cat "$WORK/out.txt"
-grep '^REPORT ' "$WORK/out.txt" | sed 's/^REPORT //' | while read -r msg; do "$K/notify.sh" "$msg" || true; done
+
+# the second exit: is its copy of the device list fresh? (Frankfurt is the
+# authority; a stale copy means new devices and revocations don't reach here)
+PULLED=$REPORTS/devices-pulled
+STALE=$REPORTS/devices-stale
+if [[ -f /etc/systemd/system/kestrel-devices.timer ]]; then
+  age=$(( NOW - $(stat -c %Y "$PULLED" 2>/dev/null || echo 0) ))
+  if (( age > 600 )); then
+    if [[ ! -e $STALE ]]; then
+      touch "$STALE"
+      if [[ -e $PULLED ]]; then since="for $((age / 60)) minutes"; else since="(no successful copy on record)"; fi
+      printf 'PROBLEM\topen\tdevices %s\t%s\n' "$HERE" "Kestrel $HERE: the device list copy from Frankfurt has not succeeded $since. New devices and revoked keys don't reach this exit until it does." >> "$WORK/out.txt"
+    fi
+  elif [[ -e $STALE ]]; then
+    printf 'PROBLEM\tclear\tdevices %s\t%s\n' "$HERE" "Kestrel $HERE: the device list copy from Frankfurt works again." >> "$WORK/out.txt"
+    rm -f "$STALE"
+  fi
+fi
+
+grep $'^PROBLEM\t' "$WORK/out.txt" | while IFS=$'\t' read -r _ what key msg; do "$K/notify.sh" "--$what" "$key" "$msg" || true; done
 
 # keep 30 days
 python3 - "$LOG" "$((NOW - KEEP_SECS))" <<'PY'

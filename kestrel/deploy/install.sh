@@ -36,12 +36,20 @@ install -o root -g root -m 0755 "$SRC/kestrel-firewall" /usr/local/sbin/kestrel-
 install -o root -g root -m 0440 "$SRC/sudoers" /etc/sudoers.d/kestrel
 visudo -cf /etc/sudoers.d/kestrel
 
-for u in geph-exit.service geph-upstream-sync.service geph-upstream-sync.timer geph-security-review.service geph-security-review.timer; do
-  install -o root -g root -m 0644 "$SRC/$u" "/etc/systemd/system/$u"
+for u in geph-exit.service geph-upstream-sync.service geph-upstream-sync.timer geph-security-review.service geph-security-review.timer \
+         kestrel-watch.service kestrel-watch.timer kestrel-drift.service kestrel-drift.timer kestrel-expiry.service kestrel-expiry.timer; do
+  # @K@ in a unit: this checkout's kestrel/ folder
+  sed "s#@K@#$(cd "$SRC/.." && pwd)#g" "$SRC/$u" > "/etc/systemd/system/$u"
+  chown root:root "/etc/systemd/system/$u"; chmod 0644 "/etc/systemd/system/$u"
 done
+install -D -o root -g root -m 0644 "$SRC/geph-exit-priority.conf" /etc/systemd/system/geph-exit.service.d/priority.conf
+install -D -o root -g root -m 0644 "$SRC/system-slice-low.conf" /etc/systemd/system/system.slice.d/kestrel-low.conf
 systemctl daemon-reload
 systemctl enable --now geph-exit.service
-systemctl enable --now geph-upstream-sync.timer geph-security-review.timer
+systemctl enable --now kestrel-watch.timer kestrel-drift.timer kestrel-expiry.timer
+# The upstream sync (which can ask Claude Code to fix a failed rebase) and the
+# weekly security review are installed but not switched on: automatic AI work
+# is off by the owner's choice. Deploys go through kestrel/deploy-release.sh.
 sleep 3
 systemctl --no-pager --lines=5 status geph-exit.service || true
 /usr/local/sbin/kestrel-firewall check

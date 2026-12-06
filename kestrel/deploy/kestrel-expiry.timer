@@ -1,0 +1,10 @@
+[Unit]
+Description=Kestrel: expiry dates daily
+
+[Timer]
+OnCalendar=*-*-* 07:15:00 UTC
+Persistent=true
+RandomizedDelaySec=600
+
+[Install]
+WantedBy=timers.target

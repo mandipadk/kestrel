@@ -3,9 +3,10 @@
 # Frankfurt builds, tests and deploys (sync.sh); this copies its current
 # release (both servers are arm64), proves this exit with the live lockdown
 # test (pages through it, strangers refused, nothing on this host's loopback
-# reachable), and rolls back to the last good release if it fails. The engine
+# reachable), and rolls back to the last good release if it fails. It also
+# keeps this checkout's scripts on Frankfurt's commit. The engine
 # itself is the same build Frankfurt already tested on the packet path. Run by
-# kestrel-follow.timer an hour after Frankfurt's daily sync.
+# kestrel-follow.timer daily, and by deploy-release.sh right after a deploy.
 #   follow.sh            follow Frankfurt if it moved
 #   follow.sh --force    reinstall and retest even if unchanged
 set -uo pipefail
@@ -31,6 +32,19 @@ fail() {
 SHA=$(ssh -o BatchMode=yes -o ConnectTimeout=8 frankfurt 'basename "$(readlink -f /opt/kestrel/current)"') || fail "could not reach Frankfurt"
 [[ $SHA =~ ^[0-9a-f]{12}$ ]] || fail "Frankfurt reported an odd release name: $SHA"
 CUR=$(basename "$(readlink -f $OPT/current)" 2>/dev/null || true)
+
+# the scripts Frankfurt runs (straight from its checkout, over ssh: its
+# commit may not be on GitHub yet). Moved every run, release or not, and only
+# onto a clean tree; drift.py reports when the two differ for a day.
+follow_scripts() {
+  local head
+  head=$(ssh -o BatchMode=yes frankfurt "git -C ~/code/kestrel rev-parse HEAD") || return 1
+  [[ $(git -C "$K/.." rev-parse HEAD) == "$head" ]] && return 0
+  [[ -z $(git -C "$K/.." status --porcelain --untracked-files=no) ]] || { echo "note: local script changes here; not moving them"; return 1; }
+  git -C "$K/.." fetch -q frankfurt:code/kestrel kestrel && git -C "$K/.." checkout -q --detach "$head"
+}
+follow_scripts || echo "note: could not move the scripts to Frankfurt's commit"
+
 if [[ $SHA == "$CUR" && ${1:-} != --force ]]; then
   echo "already on $SHA"; report ok "On $SHA, same as Frankfurt."; exit 0
 fi
@@ -44,9 +58,6 @@ for b in geph5-exit geph5-client kestrelctl; do
 done
 chmod 0755 "$REL.new"/*
 rm -rf "$REL"; mv "$REL.new" "$REL"
-# the scripts this release was tested with
-git -C "$K/.." fetch -q origin && git -C "$K/.." checkout -q "$(ssh -o BatchMode=yes frankfurt "git -C ~/code/kestrel rev-parse HEAD")" 2>/dev/null \
-  || echo "note: could not move the scripts to Frankfurt's commit"
 
 echo "== install and restart"
 PREV=$(readlink $OPT/current || true)

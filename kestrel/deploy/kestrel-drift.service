@@ -1,0 +1,11 @@
+[Unit]
+Description=Kestrel: compare what runs with the code (releases, page, edges, scripts)
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+Nice=10
+# @K@: the kestrel/ folder of this server's checkout (set by the installer)
+ExecStart=@K@/drift.py
+TimeoutStartSec=300

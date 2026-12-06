@@ -1,0 +1,11 @@
+[Unit]
+Description=Kestrel: TestFlight build and signing certificate expiry dates
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+Nice=10
+# @K@: the kestrel/ folder of this server's checkout (set by the installer)
+ExecStart=@K@/expiry.py
+TimeoutStartSec=600

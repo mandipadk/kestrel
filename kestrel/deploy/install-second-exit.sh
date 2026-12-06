@@ -49,11 +49,15 @@ fi
 install -o root -g root -m 0755 "$SRC/kestrel-firewall" /usr/local/sbin/kestrel-firewall
 install -o root -g root -m 0440 "$SRC/sudoers" /etc/sudoers.d/kestrel
 visudo -cf /etc/sudoers.d/kestrel
-for u in geph-exit.service kestrel-devices.service kestrel-devices.timer kestrel-follow.service kestrel-follow.timer; do
-  install -o root -g root -m 0644 "$SRC/$u" "/etc/systemd/system/$u"
+for u in geph-exit.service kestrel-devices.service kestrel-devices.timer kestrel-follow.service kestrel-follow.timer kestrel-watch.service kestrel-watch.timer; do
+  # @K@ in a unit: this checkout's kestrel/ folder
+  sed "s#@K@#$(cd "$SRC/.." && pwd)#g" "$SRC/$u" > "/etc/systemd/system/$u"
+  chown root:root "/etc/systemd/system/$u"; chmod 0644 "/etc/systemd/system/$u"
 done
+install -D -o root -g root -m 0644 "$SRC/geph-exit-priority.conf" /etc/systemd/system/geph-exit.service.d/priority.conf
+install -D -o root -g root -m 0644 "$SRC/system-slice-low.conf" /etc/systemd/system/system.slice.d/kestrel-low.conf
 systemctl daemon-reload
-systemctl enable --now geph-exit.service kestrel-devices.timer kestrel-follow.timer
+systemctl enable --now geph-exit.service kestrel-devices.timer kestrel-follow.timer kestrel-watch.timer
 sleep 3
 systemctl --no-pager --lines=5 status geph-exit.service || true
 /usr/local/sbin/kestrel-firewall check

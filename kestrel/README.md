@@ -33,7 +33,7 @@ No Geph broker, no Geph account, no paid plan.
   `/etc/kestrel/exit.yaml` and probes get no reply at all (not even Geph's ping echo).
 - **Sentinel.** The exit notes each device's network (ASN and country, not the address) and
   whether it came in hidden. If a revoked or replaced key tries again, it records an alert; the
-  status page lists it and pushes a note to the owner's phone.
+  status page lists it under Needs you.
 - **In-tunnel report.** A device can open `status.kestrel.internal` (or `shield-pause`,
   `shield-resume`) through its own tunnel to get its own Shield numbers; the engine exposes it as
   the `kestrel_exit` control method, which the apps use.
@@ -92,7 +92,19 @@ No Geph broker, no Geph account, no paid plan.
   device leaves a dead exit in seconds.
 - **Exit watch.** Every 5 minutes each exit checks the other with a real device handshake and a page
   load, directly and disguised (`watch.sh`, `kestrel-watch.timer`). The page shows 30 days of it;
-  ten minutes without an answer is reported to the agent on this work.
+  ten minutes without an answer, from the exit or from one of its two paths, goes on the page's
+  Problems list until it recovers. So does a device list on Chicago older than 10 minutes.
+- **Problems list, no pushes.** What the automation finds (`notify.sh`, `problems.py`) is listed
+  on the status page with when it started and cleared; nothing goes to a phone or an AI agent.
+- **Deploys.** `deploy-release.sh <commit>` puts one commit of branch `kestrel` on the exits as it
+  is: build, unit, firewall and lockdown tests, install beside `last-good`, restart, live checks,
+  roll back on failure, then Chicago follows. `--dry-run` stops before installing.
+- **Drift and expiry checks.** Hourly, `drift.py` compares each exit's release, the live page, the
+  disguise edges and Chicago's scripts with the code; a difference older than a day is listed.
+  Daily, `expiry.py` reads the TestFlight build and signing certificate dates from GitHub and
+  lists each from 14 days before it runs out.
+- **Exit priority.** `geph-exit` gets ten times the default CPU weight, 512 MB of protected memory
+  and a low OOM score (`deploy/geph-exit-priority.conf`).
 - **The old Mac client.** Mac 1.4 finds the round-1 command-line client (its LaunchAgent and the
   proxies it set) and removes it with one click; CI installs a stand-in and checks nothing is left.
 
@@ -104,7 +116,8 @@ No Geph broker, no Geph account, no paid plan.
 | `binaries/geph5-exit/src/kestrel.rs` | the gate, bans, per-device limits and usage |
 | `binaries/kestrelctl` | add, list, revoke and rotate devices |
 | `kestrel/lockdown-test.sh` | proves only enrolled devices get through |
-| `kestrel/sync.sh` | daily: rebase on upstream, build, test, deploy or roll back |
+| `kestrel/deploy-release.sh` | build, test and deploy one commit of `kestrel`, or roll back |
+| `kestrel/sync.sh` | rebase on upstream, build, test, deploy or roll back (timer off) |
 | `kestrel/security-review.sh` | weekly: audits, firewall, lockdown and a code review |
 | `kestrel/deploy/` | systemd units, firewall, config and one-time install |
 | `binaries/geph5-exit/src/kestrel/shield.rs` | Shield: lists, NXDOMAIN answers, per-device counts |
@@ -114,6 +127,8 @@ No Geph broker, no Geph account, no paid plan.
 | `binaries/geph5-client/src/kestrel_disguise.rs` | the disguised link (WebSocket over HTTPS) |
 | `kestrel/edge` | the disguised address's server end |
 | `kestrel/watch.sh` | each exit checks the other every 5 minutes |
+| `kestrel/drift.py`, `kestrel/expiry.py` | hourly drift check, daily expiry dates |
+| `kestrel/notify.sh`, `kestrel/problems.py` | the Problems list on the status page |
 | `kestrel/allow-sync.py` | Shield allow lists, merged both ways between the exits |
 
 ## On the server

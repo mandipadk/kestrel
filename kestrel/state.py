@@ -111,7 +111,7 @@ out = {
     "shieldList": list_info(),
     "timers": {
         t: unit(t, "ActiveState", "NextElapseUSecRealtime", "LastTriggerUSec")
-        for t in ("geph-upstream-sync.timer", "geph-security-review.timer", "kestrel-follow.timer", "kestrel-devices.timer", "kestrel-watch.timer")
+        for t in ("geph-upstream-sync.timer", "geph-security-review.timer", "kestrel-follow.timer", "kestrel-devices.timer", "kestrel-watch.timer", "kestrel-drift.timer", "kestrel-expiry.timer")
     },
     # the second exit: following Frankfurt's release
     "follow": load(f"{STATE}/reports/latest-follow.json"),
@@ -121,6 +121,10 @@ out = {
     "lastGood": run("readlink", "/opt/kestrel/last-good").strip().rsplit("/", 1)[-1],
     "pubkey": run("/opt/kestrel/current/kestrelctl", "pubkey").strip(),
     "watch": watch(),
+    # what this exit's automation found (notify.sh, problems.py): open
+    # problems, and cleared ones and one-off notes from the last 14 days
+    "problems": [{**p, "city": city()} for p in (load(f"{STATE}/reports/problems.json", []) or [])],
+    "deploy": load(f"{STATE}/reports/latest-deploy.json"),
     # each exit's disguised address host (the path stays private)
     "disguise": {e["city"]: e["disguise"].split("/")[2] for e in (load(f"{STATE}/exits.json", []) or []) if e.get("disguise")},
 }

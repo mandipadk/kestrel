@@ -1,17 +1,19 @@
 #!/usr/bin/env bash
-# notify.sh "<message>": report something Kestrel's automation did (a failed
-# update, a security review, an alert) to the agent working on Kestrel (want
-# fec5092f) via Switchback on Chicago, not to the owner's phone: the agent
-# fixes what it can and tells the owner in its report. Gives up after 25
-# seconds; nobody needs to answer it.
-msg=${1:?message}
-work=${KESTREL_WORK:-fec5092f}
-echo "$(date -u +%FT%TZ) $msg" >> /var/lib/kestrel/reports/notifications.log 2>/dev/null
-if [[ -d "$HOME/apps/switchback" && -x "$HOME/.local/bin/ask-me" ]]; then
-  # already on the Switchback server (the second exit runs there)
-  timeout 25 "$HOME/.local/bin/ask-me" "$msg" kestrel --work "$work" >/dev/null 2>&1 || true
+# notify.sh: record something Kestrel's automation found on the Problems list
+# of the Kestrel page (problems.py), for the owner to see when they look.
+#   notify.sh "<message>"                 something that happened once
+#   notify.sh --open <key> "<message>"    a problem started (or changed)
+#   notify.sh --clear <key> "<message>"   that problem is over
+# Nothing is pushed to a phone or handed to an AI agent: the owner asked for
+# neither. Every call is also kept in reports/notifications.log.
+K=$(cd "$(dirname "$0")" && pwd)
+case ${1:-} in
+  --open|--clear) what=${1#--}; key=${2:?key}; msg=${3:?message} ;;
+  *) what=note; key=""; msg=${1:?message} ;;
+esac
+echo "$(date -u +%FT%TZ) $what${key:+ $key} $msg" >> /var/lib/kestrel/reports/notifications.log 2>/dev/null
+if [[ $what == note ]]; then
+  python3 "$K/problems.py" note "$msg"
 else
-  timeout 25 ssh -o BatchMode=yes -o ConnectTimeout=10 chicago \
-    "~/.local/bin/ask-me $(printf '%q' "$msg") kestrel --work $(printf '%q' "$work")" \
-    >/dev/null 2>&1 || true
+  python3 "$K/problems.py" "$what" "$key" "$msg"
 fi
