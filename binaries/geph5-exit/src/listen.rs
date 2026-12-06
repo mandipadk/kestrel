@@ -255,6 +255,12 @@ async fn handle_client(mut client: impl Pipe) -> anyhow::Result<()> {
                         write_prepend_length(&refused.stdcode(), &mut client),
                     )
                     .await;
+                    if revoked.is_none() {
+                        // a good key with its clock off: the owner's device,
+                        // so no strike against its address
+                        crate::kestrel::refused_known_device();
+                        return Err(err);
+                    }
                 }
                 crate::kestrel::refused_handshake(revoked, remote_ip);
                 return Err(err);
@@ -355,6 +361,11 @@ async fn handle_client(mut client: impl Pipe) -> anyhow::Result<()> {
     let live = device
         .as_ref()
         .map(|(device, _)| crate::kestrel::track_session(device));
+    if let Some((device, _)) = &device
+        && !crate::kestrel::still_allowed(device)
+    {
+        anyhow::bail!("the device was revoked as it connected");
+    }
     let revoked = async {
         match &live {
             Some(live) => live.cut().await,

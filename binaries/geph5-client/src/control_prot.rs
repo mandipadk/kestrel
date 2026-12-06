@@ -266,17 +266,21 @@ impl ControlProtocol for ControlProtocolImpl {
             .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
             .take(32)
             .collect();
-        let set = match change.get("disguise_addrs") {
-            None | Some(Value::Null) => vec![],
+        // whatever is wrong with the addresses, the reconnect still happens:
+        // the network changed either way
+        let (set, errors) = match change.get("disguise_addrs") {
+            None | Some(Value::Null) => (vec![], vec![]),
             Some(addrs) => {
-                let addrs: std::collections::BTreeMap<String, Vec<String>> =
-                    serde_json::from_value(addrs.clone())
-                        .map_err(|e| format!("disguise_addrs: {e}"))?;
-                crate::kestrel_exits::set_disguise_addrs(&self.ctx, &addrs)?
+                match serde_json::from_value::<std::collections::BTreeMap<String, Vec<String>>>(
+                    addrs.clone(),
+                ) {
+                    Ok(addrs) => crate::kestrel_exits::set_disguise_addrs(&self.ctx, &addrs),
+                    Err(e) => (vec![], vec![format!("disguise_addrs: {e}")]),
+                }
             }
         };
         let closed = crate::session::reconnect(&self.ctx, &reason);
-        Ok(json!({ "closed_sessions": closed, "disguise_addrs_set": set }))
+        Ok(json!({ "closed_sessions": closed, "disguise_addrs_set": set, "errors": errors }))
     }
 }
 

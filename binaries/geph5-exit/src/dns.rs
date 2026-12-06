@@ -126,16 +126,22 @@ pub async fn raw_dns_respond(req: Bytes, filter: FilterOptions) -> anyhow::Resul
         .context("DNS connection pool wait timed out")?
         .context("DNS connection pool closed")?;
     let start = preferred_upstream();
-    let (answered_by, resp) = first_answer(UPSTREAMS.len(), start, |i| {
-        let req = req.clone();
-        async move {
-            tokio::time::timeout(UPSTREAM_TIMEOUT, ask_upstream(i, req))
-                .await
-                .with_context(|| format!("{} timed out", UPSTREAMS[i].name()))?
-                .with_context(|| format!("{} failed", UPSTREAMS[i].name()))
-        }
-    })
-    .await?;
+    // the whole chain gets a bound too, so a lookup never holds its slot
+    // for every upstream's timeout in turn
+    let (answered_by, resp) = tokio::time::timeout(
+        DNS_CHAIN_TIMEOUT,
+        first_answer(UPSTREAMS.len(), start, |i| {
+            let req = req.clone();
+            async move {
+                tokio::time::timeout(UPSTREAM_TIMEOUT, ask_upstream(i, req))
+                    .await
+                    .with_context(|| format!("{} timed out", UPSTREAMS[i].name()))?
+                    .with_context(|| format!("{} failed", UPSTREAMS[i].name()))
+            }
+        }),
+    )
+    .await
+    .context("no DNS upstream answered in time")??;
     if answered_by != start {
         tracing::warn!(
             upstream = UPSTREAMS[answered_by].name(),
@@ -180,8 +186,10 @@ const UPSTREAMS: [Upstream; 4] = [
     Upstream::Local,
 ];
 
-/// How long one upstream gets before the next is asked.
+/// How long one upstream gets before the next is asked...
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(2);
+/// ...and all of them together.
+const DNS_CHAIN_TIMEOUT: Duration = Duration::from_secs(6);
 /// After a fallback answered, how long before the first upstream is tried
 /// first again.
 const RETRY_FIRST_AFTER: Duration = Duration::from_secs(300);
@@ -233,16 +241,20 @@ async fn ask_upstream(idx: usize, req: Bytes) -> anyhow::Result<Bytes> {
         UPSTREAMS
             .iter()
             .map(|u| match u {
-                Upstream::Doh { host, ip } => Some(
-                    reqwest::Client::builder()
+                Upstream::Doh { host, ip } => {
+                    let builder = reqwest::Client::builder()
                         .timeout(UPSTREAM_TIMEOUT)
                         .resolve(host, SocketAddr::from((*ip, 0)))
-                        .http1_only()
                         .pool_max_idle_per_host(DNS_MAX_CONNECTIONS)
-                        .pool_idle_timeout(Duration::from_secs(1))
-                        .build()
-                        .unwrap(),
-                ),
+                        .pool_idle_timeout(Duration::from_secs(1));
+                    // Cloudflare as before; Quad9 answers HTTP/1.1 with 505
+                    let builder = if host.starts_with("cloudflare") {
+                        builder.http1_only()
+                    } else {
+                        builder
+                    };
+                    Some(builder.build().unwrap())
+                }
                 Upstream::Local => None,
             })
             .collect()

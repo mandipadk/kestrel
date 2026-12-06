@@ -197,6 +197,19 @@ pub fn learn(ctx: &AnyCtx<Config>, told: &serde_json::Value) {
         exits = debug(next.iter().map(|e| e.city.as_str()).collect::<Vec<_>>()),
         "learnt the owner's exits"
     );
+    // an exit that moved keeps its old address as a fallback (in memory),
+    // in case the report was wrong or stale
+    for (old, new) in current.iter().filter_map(|c| {
+        next.iter()
+            .find(|n| n.pubkey.eq_ignore_ascii_case(&c.pubkey) && n.endpoint != c.endpoint)
+            .map(|n| (c, n))
+    }) {
+        tracing::info!(exit = new.city.as_str(), "the exit moved: following it");
+        ctx.get(PREVIOUS_ENDPOINT)
+            .write()
+            .unwrap()
+            .insert(old.pubkey.to_ascii_lowercase(), old.endpoint.clone());
+    }
     *ctx.get(LEARNT).write().unwrap() = next.clone();
     // Always disguised, but on a direct link because no disguised address was
     // known: now that the exit in use has one, start the sessions over so
@@ -224,40 +237,52 @@ pub fn learn(ctx: &AnyCtx<Config>, told: &serde_json::Value) {
 /// with `addrs` (the Apple tunnel looks them up outside its own resolver on
 /// a network change). Each must be "ip:port"; an empty list clears them.
 /// Returns the cities set; unknown cities are an error, so a typo shows.
+/// Returns the cities set and what was wrong with the rest (unknown cities,
+/// addresses that aren't "ip:port", which are left out).
 pub fn set_disguise_addrs(
     ctx: &AnyCtx<Config>,
     addrs: &std::collections::BTreeMap<String, Vec<String>>,
-) -> Result<Vec<String>, String> {
-    let mut list = exit_list(ctx);
-    let next = with_disguise_addrs(&list, addrs)?;
-    let set = addrs.keys().cloned().collect();
+) -> (Vec<String>, Vec<String>) {
+    let list = exit_list(ctx);
+    let (next, set, errors) = with_disguise_addrs(&list, addrs);
     if next != list {
-        list = next;
         tracing::info!(cities = debug(&set), "took new disguised addresses");
-        *ctx.get(LEARNT).write().unwrap() = list;
+        *ctx.get(LEARNT).write().unwrap() = next;
     }
-    Ok(set)
+    (set, errors)
 }
 
 fn with_disguise_addrs(
     list: &[KestrelExit],
     addrs: &std::collections::BTreeMap<String, Vec<String>>,
-) -> Result<Vec<KestrelExit>, String> {
+) -> (Vec<KestrelExit>, Vec<String>, Vec<String>) {
     let mut next = list.to_vec();
+    let (mut set, mut errors) = (Vec::new(), Vec::new());
     for (city, given) in addrs {
-        if let Some(bad) = given.iter().find(|a| a.parse::<std::net::SocketAddr>().is_err()) {
-            return Err(format!("not an ip:port: {bad}"));
-        }
+        let good: Vec<String> = given
+            .iter()
+            .filter(|a| {
+                let ok = a.parse::<std::net::SocketAddr>().is_ok();
+                if !ok {
+                    errors.push(format!("not an ip:port: {a}"));
+                }
+                ok
+            })
+            .take(16)
+            .cloned()
+            .collect();
         let mut found = false;
         for e in next.iter_mut().filter(|e| e.city.eq_ignore_ascii_case(city)) {
-            e.disguise_addrs = given.iter().take(16).cloned().collect();
+            e.disguise_addrs = good.clone();
             found = true;
         }
-        if !found {
-            return Err(format!("no exit in {city}"));
+        if found {
+            set.push(city.clone());
+        } else {
+            errors.push(format!("no exit in {city}"));
         }
     }
-    Ok(next)
+    (next, set, errors)
 }
 
 /// When the next re-race is due early (a network change, a new exit).
@@ -295,12 +320,14 @@ pub async fn rerace_loop(ctx: AnyCtx<Config>) {
     }
 }
 
-/// Whether to leave the exit in use (its handshake took `current`, or it
-/// didn't answer) for one whose handshake took `best`: only when clearly
-/// faster, so two close exits don't swap back and forth.
+/// Whether to leave the exit in use (its handshake took `current`) for one
+/// whose handshake took `best`: only when clearly faster, so two close exits
+/// don't swap back and forth. A comparison dial to the exit in use that
+/// failed proves nothing (its sessions may be fine): a dead exit is left by
+/// failover, not here.
 fn clearly_faster(current: Option<Duration>, best: Duration) -> bool {
     match current {
-        None => true,
+        None => false,
         Some(current) => {
             let margin = (current / 4).max(Duration::from_millis(30));
             best + margin < current
@@ -426,6 +453,39 @@ async fn dial_link(
     Ok((pubkey, descriptor, pipe, was_disguised))
 }
 
+/// The address an exit had before a report moved it (by key), tried when
+/// the new one doesn't answer.
+static PREVIOUS_ENDPOINT: CtxField<RwLock<std::collections::HashMap<String, String>>> =
+    |_| RwLock::new(Default::default());
+
+/// Dials `exit`, falling back to its previous address if it moved and the
+/// new one fails.
+async fn dial_link_or_previous(
+    ctx: &AnyCtx<Config>,
+    exit: &KestrelExit,
+) -> anyhow::Result<(ed25519_dalek::VerifyingKey, ExitDescriptor, Box<dyn Pipe>, bool)> {
+    let previous = ctx
+        .get(PREVIOUS_ENDPOINT)
+        .read()
+        .unwrap()
+        .get(&exit.pubkey.to_ascii_lowercase())
+        .cloned();
+    match (dial_link(ctx, exit).await, previous) {
+        (Ok(v), _) => Ok(v),
+        (Err(err), Some(previous)) if previous != exit.endpoint => {
+            tracing::warn!(
+                exit = exit.city.as_str(),
+                err = %format_args!("{err:#}"),
+                "the exit's new address failed: trying its previous one"
+            );
+            let mut old = exit.clone();
+            old.endpoint = previous;
+            dial_link(ctx, &old).await
+        }
+        (Err(err), _) => Err(err),
+    }
+}
+
 /// One dial and handshake with one exit. `connecting`: for a session (not a
 /// comparison), so its link is the one the device now uses.
 async fn attempt(
@@ -435,7 +495,7 @@ async fn attempt(
     connecting: bool,
 ) -> anyhow::Result<Connected> {
     async {
-        let (pubkey, descriptor, pipe, disguised) = dial_link(ctx, &exit).await?;
+        let (pubkey, descriptor, pipe, disguised) = dial_link_or_previous(ctx, &exit).await?;
         // a Kestrel device has no broker: its credential is its device key
         let authed = match client_auth(ctx, bytes::Bytes::new(), pipe, pubkey).await {
             Ok(authed) => authed,
@@ -644,20 +704,28 @@ mod tests {
                 addrs.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
             )])
         };
-        let next = with_disguise_addrs(&list, &given("chicago", &["172.67.1.2:443", "[2606:4700::1]:443"])).unwrap();
+        let (next, set, errors) =
+            with_disguise_addrs(&list, &given("chicago", &["172.67.1.2:443", "[2606:4700::1]:443"]));
         assert_eq!(next[1].disguise_addrs, ["172.67.1.2:443", "[2606:4700::1]:443"]);
         assert!(next[0].disguise_addrs.is_empty());
+        assert_eq!((set, errors), (vec!["chicago".to_string()], vec![]));
         // an empty list clears them
-        assert!(with_disguise_addrs(&list, &given("Chicago", &[])).unwrap()[1].disguise_addrs.is_empty());
-        assert!(with_disguise_addrs(&list, &given("Chicago", &["edge.example:443"])).is_err());
-        assert!(with_disguise_addrs(&list, &given("Paris", &["192.0.2.1:443"])).is_err());
+        assert!(with_disguise_addrs(&list, &given("Chicago", &[])).0[1].disguise_addrs.is_empty());
+        // a bad address is left out, the good ones still taken
+        let (next, _, errors) =
+            with_disguise_addrs(&list, &given("Chicago", &["edge.example:443", "2606:4700::1", "172.67.1.3:443"]));
+        assert_eq!(next[1].disguise_addrs, ["172.67.1.3:443"]);
+        assert_eq!(errors.len(), 2);
+        let (next, set, errors) = with_disguise_addrs(&list, &given("Paris", &["192.0.2.1:443"]));
+        assert_eq!(next, list);
+        assert!(set.is_empty() && errors.len() == 1);
     }
 
     #[test]
     fn only_a_clearly_faster_exit_is_worth_moving_to() {
         let ms = Duration::from_millis;
-        // the exit in use didn't answer: move
-        assert!(clearly_faster(None, ms(400)));
+        // one failed comparison dial to the exit in use is no reason to move
+        assert!(!clearly_faster(None, ms(40)));
         // a far exit (180 ms) after a failover, the near one back (40 ms)
         assert!(clearly_faster(Some(ms(180)), ms(40)));
         // two close exits: stay put

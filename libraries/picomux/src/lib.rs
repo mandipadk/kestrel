@@ -127,7 +127,7 @@ impl RxClock {
 }
 
 /// A probe skips its ping when the peer was heard this recently.
-const PROBE_FRESH: Duration = Duration::from_secs(1);
+const PROBE_FRESH: Duration = Duration::from_millis(500);
 
 /// The timeout for a probe: at least `requested`, and never less than a few
 /// round trips on this mux as measured, so a slow link isn't taken for dead.
@@ -563,7 +563,7 @@ async fn picomux_inner(
                 })
             };
             let start = Instant::now();
-            let heard_before = rx_clock.mark();
+            let mut heard_before = rx_clock.mark();
             // Unanswered pings are sent again every `timeout`; the mux dies
             // when the last allowed one goes unanswered and nothing else has
             // come from the peer either. A probe meanwhile can bring that
@@ -628,8 +628,13 @@ async fn picomux_inner(
                     }
                     Wait::Probe(requested) => {
                         if rx_clock.quiet_for() >= PROBE_FRESH {
+                            // only what comes after the probe proves the
+                            // peer is there now: send a fresh ping for it
                             let by = Instant::now() + probe_timeout(requested, *ping_stats.lock());
                             dead_at = dead_at.min(by);
+                            heard_before = rx_clock.mark();
+                            send_ping();
+                            resent = true;
                         }
                     }
                     Wait::Timer => {
@@ -1057,7 +1062,7 @@ mod tests {
     fn a_probe_leaves_a_live_peer_alone() {
         block_on(async move {
             let (a, b) = setup_picomux_pair().await;
-            tokio::time::sleep(Duration::from_millis(1200)).await;
+            tokio::time::sleep(Duration::from_millis(700)).await;
             a.probe(Duration::from_millis(200));
             tokio::time::sleep(Duration::from_millis(600)).await;
             assert!(a.is_alive() && b.is_alive());
@@ -1074,7 +1079,7 @@ mod tests {
                 timeout: Duration::from_secs(30),
             });
             let _reader = spawn(count_pings(peer_read, Arc::new(AtomicU64::new(0))));
-            tokio::time::sleep(Duration::from_millis(1100)).await;
+            tokio::time::sleep(Duration::from_millis(600)).await;
             let start = Instant::now();
             mux.probe(Duration::from_millis(300));
             mux.wait_until_dead()
@@ -1084,6 +1089,33 @@ mod tests {
                 .unwrap_err();
             let took = start.elapsed();
             assert!(took >= Duration::from_millis(250), "died before the probe's timeout: {took:?}");
+        })
+    }
+
+    #[test]
+    fn a_probe_during_a_ping_only_counts_what_comes_after_it() {
+        block_on(async move {
+            let (mut mux, peer_read, mut peer_write) = raw_peer();
+            mux.set_liveness(LivenessConfig {
+                ping_interval: Duration::from_secs(1800),
+                timeout: Duration::from_secs(30),
+            });
+            let _reader = spawn(count_pings(peer_read, Arc::new(AtomicU64::new(0))));
+            // the opening ping waits out its 30 s; the peer says something
+            // once, then goes silent
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            peer_write
+                .write_all(&Frame::new_empty(0, CMD_NOP).bytes())
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            mux.probe(Duration::from_millis(300));
+            // the frame from before the probe must not keep the mux alive
+            mux.wait_until_dead()
+                .timeout(Duration::from_secs(3))
+                .await
+                .expect("a frame from before the probe hid a dead peer")
+                .unwrap_err();
         })
     }
 

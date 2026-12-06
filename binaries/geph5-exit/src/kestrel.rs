@@ -391,6 +391,26 @@ pub fn track_session(device: &Device) -> LiveGuard {
     LiveGuard { id, cut }
 }
 
+/// Whether `device` (as authorized) is still let in by the device file. A
+/// session checks once it is tracked, so a change between its handshake and
+/// its tracking can't slip past the watcher.
+pub fn still_allowed(device: &Device) -> bool {
+    let Some(path) = CONFIG_FILE.wait().kestrel_devices.as_ref() else {
+        return false;
+    };
+    load_devices(path).is_ok_and(|file| {
+        file.devices.iter().any(|d| {
+            !d.revoked && d.name == device.name && d.pubkey.eq_ignore_ascii_case(&device.pubkey)
+        })
+    })
+}
+
+/// A known device was refused for its clock: no strike against its
+/// address (it is the owner's), only the count.
+pub fn refused_known_device() {
+    count_rejection();
+}
+
 /// Ends the open sessions of every device `file` no longer lets in (revoked,
 /// removed, or given a new key). Returns how many it ended.
 pub fn cut_disallowed(file: &DeviceFile) -> usize {
