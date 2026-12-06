@@ -453,7 +453,7 @@ struct SetupView: View {
                     .font(.system(size: 13, weight: .semibold))
                 Text(model.device == nil
                      ? "On the Kestrel page, add a Mac and choose Open in Kestrel. Or copy its setup code and paste it here."
-                     : "On the Kestrel page, rotate this Mac's key and choose Open in Kestrel, or paste the new code here. Kestrel reconnects with it.")
+                     : "On the Kestrel page, make a new code for this Mac and choose Open in Kestrel, or paste it here. Kestrel reconnects with it.")
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.top, 4)

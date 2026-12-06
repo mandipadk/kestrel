@@ -99,7 +99,7 @@ extension TunnelModel {
     var dotState: DotState { isOn ? .live : isBusy ? .busy : .off }
 
     var statusWord: String {
-        if notReachingExit { return "Not reaching any exit" }
+        if notReachingExit { return "No exit answers" }
         switch status {
         case .connected: return "Connected"
         case .connecting: return "Connecting"
@@ -110,7 +110,7 @@ extension TunnelModel {
     }
 
     var statusLine: String {
-        if notReachingExit { return "Nothing gets through until an exit answers." }
+        if notReachingExit { return "Not reaching any exit, so nothing gets through yet." }
         if let since = connectedSince, isOn {
             return "Private since \(since.formatted(date: .omitted, time: .shortened))."
         }
@@ -188,6 +188,8 @@ struct PrimaryButton: View {
 struct ShieldPanel: View {
     let shield: ExitReport.Shield?
     let connected: Bool
+    /// the tunnel is up but no exit answers yet
+    var waiting = false
     var topCount = 3
     var onPause: ((Bool) -> Void)?
 
@@ -248,7 +250,7 @@ struct ShieldPanel: View {
     }
 
     private var headline: String {
-        guard let shield else { return connected ? "Checking…" : "Off while disconnected" }
+        guard let shield else { return connected ? "Checking…" : waiting ? "Off until an exit answers" : "Off while disconnected" }
         if !shield.on { return "Off for this device" }
         if shield.paused, let until = shield.pausedUntil {
             return "Paused until \(until.formatted(date: .omitted, time: .shortened))"

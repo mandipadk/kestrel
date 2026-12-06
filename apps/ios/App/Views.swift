@@ -121,7 +121,7 @@ struct HomeView: View {
                     }
                     .padding(.top, 32)
 
-                    ShieldPanel(shield: model.report?.shield, connected: model.isOn) { paused in
+                    ShieldPanel(shield: model.report?.shield, connected: model.isOn, waiting: model.isBusy) { paused in
                         Task { await model.setShieldPaused(paused) }
                     }
                     .padding(.top, 24)

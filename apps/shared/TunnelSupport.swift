@@ -194,11 +194,12 @@ enum OnDemand {
     }
 
     /// Whether this device is on one of the trusted Wi-Fi networks: nil when
-    /// the system won't name the Wi-Fi (and some are trusted).
-    static func onTrusted(_ current: String?, trusted: [String]) -> Bool? {
+    /// it is on Wi-Fi but the system won't name it (and some are trusted).
+    /// Off Wi-Fi (cellular, Ethernet) is never trusted.
+    static func onTrusted(_ current: String?, onWiFi: Bool, trusted: [String]) -> Bool? {
         guard !trusted.isEmpty else { return false }
-        guard let current else { return nil }
-        return trusted.contains(current)
+        if let current { return trusted.contains(current) }
+        return onWiFi ? nil : false
     }
 
     /// "until you connect again": a pause with no end time.
@@ -359,11 +360,21 @@ enum Reconnector {
     }
 
     typealias Sleep = @Sendable (TimeInterval) async -> Void
-    nonisolated static let realSleep: Sleep = { try? await Task.sleep(nanoseconds: UInt64($0 * 1_000_000_000)) }
+    /// Waits even in a cancelled task: a restart cut short would start the
+    /// tunnel before the old one is gone.
+    nonisolated static let realSleep: Sleep = { seconds in
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            DispatchQueue.global().asyncAfter(deadline: .now() + seconds) { cont.resume() }
+        }
+    }
+
+    /// Asked before every start: false once the owner has turned Kestrel off.
+    typealias KeepGoing = @MainActor () -> Bool
 
     /// Stops the tunnel, waits until it is really off, and starts it again.
     @discardableResult
-    static func restart(_ c: TunnelConnection, timing: Timing = Timing(), sleep: Sleep = realSleep) async -> Bool {
+    static func restart(_ c: TunnelConnection, timing: Timing = Timing(), sleep: Sleep = realSleep,
+                        keepGoing: KeepGoing = { true }) async -> Bool {
         if c.status != .disconnected && c.status != .invalid { c.stopTunnel() }
         var waited: TimeInterval = 0
         while c.status != .disconnected && c.status != .invalid && waited < timing.stopTimeout {
@@ -371,14 +382,16 @@ enum Reconnector {
             waited += timing.poll
         }
         await sleep(timing.settle)
-        return await ensureUp(c, timing: timing, sleep: sleep)
+        return await ensureUp(c, timing: timing, sleep: sleep, keepGoing: keepGoing)
     }
 
     /// Starts the tunnel unless it is up or on its way (Connect automatically
     /// may have started it already), trying again when a start fails at once.
     @discardableResult
-    static func ensureUp(_ c: TunnelConnection, timing: Timing = Timing(), sleep: Sleep = realSleep) async -> Bool {
+    static func ensureUp(_ c: TunnelConnection, timing: Timing = Timing(), sleep: Sleep = realSleep,
+                         keepGoing: KeepGoing = { true }) async -> Bool {
         for attempt in 0..<timing.attempts {
+            guard keepGoing() else { return c.status.isActive }
             if c.status.isActive {
                 if await settled(c, timing: timing, sleep: sleep) { return true }
             } else {

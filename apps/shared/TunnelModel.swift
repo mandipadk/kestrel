@@ -193,10 +193,24 @@ final class TunnelModel: ObservableObject {
             Task { @MainActor in self?.pathChanged() }
         }
         pathMonitor.start(queue: .main)
+        wifiMonitor.pathUpdateHandler = { [weak self] _ in
+            Task { @MainActor in self?.pathChanged() }
+        }
+        wifiMonitor.start(queue: .main)
     }
 
     private let pathMonitor = NWPathMonitor()
+    /// Satisfied while a Wi-Fi network is usable.
+    private let wifiMonitor = NWPathMonitor(requiredInterfaceType: .wifi)
     private var pathTask: Task<Void, Never>?
+
+    /// Whether this device is on trusted Wi-Fi (nil: on Wi-Fi whose name the
+    /// system won't give).
+    private func onTrustedWiFi() async -> Bool? {
+        guard !trustedNetworks.isEmpty else { return false }
+        return OnDemand.onTrusted(await currentNetwork(), onWiFi: wifiMonitor.currentPath.status == .satisfied,
+                                  trusted: trustedNetworks)
+    }
 
     private func pathChanged() {
         guard connectedByHand, !isSample else { return }
@@ -275,10 +289,17 @@ final class TunnelModel: ObservableObject {
         guard let (key, raw) = KeyBackup.codeToRebuild(configurationReadable: !settingsUnreadable, hasKey: hasKey,
                                                        backup: keyStore.read()) else { return }
         NSLog("Kestrel: the VPN configuration is missing; rebuilding it from the Keychain copy of the setup code")
+        // the key is still here: never show "not set up" meanwhile
+        device = key
         // Connect automatically as it was
         onDemand = defaults.bool(forKey: "onDemandWanted")
         if await install(key, raw: raw) {
             logDrop("VPN configuration was missing; rebuilt from the Keychain copy")
+        } else {
+            // declined, or the system didn't answer: the key stays, and Try
+            // Again asks once more
+            error = "Kestrel's VPN settings were removed. Allow them again to connect."
+            errorAction = .tryAgain
         }
     }
 
@@ -374,7 +395,13 @@ final class TunnelModel: ObservableObject {
             // changes come in bursts, and this app's own saves announce one too
             try? await Task.sleep(nanoseconds: 1_000_000_000)
             guard let self, !Task.isCancelled, !self.installing, !self.forgetting, self.loaded else { return }
-            switch await Self.savedManager() {
+            let savesBefore = self.saves
+            let generationBefore = self.generation
+            let read = await Self.savedManager()
+            // a save or a removal during the read makes what it read out of date
+            guard !Task.isCancelled, self.saves == savesBefore, self.generation == generationBefore,
+                  !self.installing, !self.forgetting else { return }
+            switch read {
             case .unreadable:
                 return
             case .none:
@@ -382,10 +409,10 @@ final class TunnelModel: ObservableObject {
                 NSLog("Kestrel: the VPN configuration was removed")
                 self.manager = nil
                 self.adopt(nil)
-                self.device = nil
+                // no copy to rebuild from: not set up any more
+                if self.keyStore.read() == nil { self.device = nil }
                 self.refreshStatus()
             case .manager(let m):
-                guard !self.installing else { return }
                 self.manager = m
                 self.adopt(m)
                 self.refreshStatus()
@@ -393,6 +420,10 @@ final class TunnelModel: ObservableObject {
             await self.rebuildIfMissing()
         }
     }
+
+    /// Counts the app's own saves (each start and end), so a read that a
+    /// save overlapped is not taken for the truth.
+    private var saves = 0
 
     private var loadTask: Task<Void, Never>?
 
@@ -533,7 +564,8 @@ final class TunnelModel: ObservableObject {
         if now.needsRestartAfterReset(), let at = now.resetAt, at != restartedForReset {
             restartedForReset = at
             NSLog("Kestrel: no exit since the network changed and the engine can't redial; restarting the tunnel")
-            await restartTunnel()
+            // its own task: the restart's stop ends the health checks
+            Task { await self.restartTunnel() }
         }
     }
 
@@ -567,7 +599,7 @@ final class TunnelModel: ObservableObject {
     func fix(_ action: FixAction) async {
         switch action {
         case .tryAgain:
-            if manager == nil { await load() }
+            if manager == nil { await rebuildIfMissing() }
             if tunnelActive { await restartTunnel() } else { await connect() }
         case .scanNewCode, .allowExtension:
             // the views open the scanner or System Settings
@@ -739,7 +771,12 @@ final class TunnelModel: ObservableObject {
             error = nil
             errorAction = nil
         }
-        if await Reconnector.restart(SystemConnection(m.connection)) { return }
+        let began = Date()
+        if await Reconnector.restart(SystemConnection(m.connection), keepGoing: { [weak self] in
+            !(self?.ownerStopped(since: began) ?? true)
+        }) { return }
+        // turned off meanwhile: that is no failure
+        if ownerStopped(since: began) { return }
         let err = await lastDisconnectError(m.connection)
         let plain = err.map(PlainError.from)
         error = plain?.sentence ?? "Kestrel couldn't connect again."
@@ -752,7 +789,10 @@ final class TunnelModel: ObservableObject {
     @discardableResult
     func ensureUp() async -> Bool {
         guard let m = manager else { return false }
-        return await Reconnector.ensureUp(SystemConnection(m.connection))
+        let began = Date()
+        return await Reconnector.ensureUp(SystemConnection(m.connection), keepGoing: { [weak self] in
+            !(self?.ownerStopped(since: began) ?? true)
+        })
     }
 
     private func lastDisconnectError(_ conn: NEVPNConnection) async -> NSError? {
@@ -914,7 +954,11 @@ final class TunnelModel: ObservableObject {
         // removed while this waited: don't bring it back
         guard started == generation else { return false }
         installing = true
-        defer { installing = false }
+        saves += 1
+        defer {
+            installing = false
+            saves += 1
+        }
         for attempt in 0..<2 {
             let m: NETunnelProviderManager
             // whether m is a configuration the system has (not a new one)
@@ -983,6 +1027,7 @@ final class TunnelModel: ObservableObject {
 
     /// Connects, or turns Kestrel off (pausing Connect automatically).
     func toggle() async {
+        if manager == nil, device != nil { await rebuildIfMissing() }
         guard let m = manager else { return }
         let now = m.connection.status
         if now.isActive || now == .disconnecting {
@@ -1008,8 +1053,8 @@ final class TunnelModel: ObservableObject {
         guard let current = manager else { return }
         if pausedUntil != nil { setPause(nil) }
         // on trusted Wi-Fi the system would take a connection made by hand down
-        let wifi = onDemand ? await currentNetwork() : nil
-        let byHand = onDemand && OnDemand.onTrusted(wifi, trusted: trustedNetworks) != false
+        let trustedHere = onDemand ? await onTrustedWiFi() : false
+        let byHand = onDemand && trustedHere != false
         let rulesWrong = onDemand && (!current.isOnDemandEnabled || OnDemand.byHand(current.onDemandRules) != byHand)
         if !current.isEnabled || rulesWrong {
             connectedByHand = byHand
@@ -1025,9 +1070,12 @@ final class TunnelModel: ObservableObject {
         // a start that reaches the previous tunnel as it leaves (off and on
         // again quickly) fails at once: try again rather than give up
         restarting = true
-        let up = await Reconnector.ensureUp(SystemConnection(m.connection))
+        let began = Date()
+        let up = await Reconnector.ensureUp(SystemConnection(m.connection), keepGoing: { [weak self] in
+            !(self?.ownerStopped(since: began) ?? true)
+        })
         restarting = false
-        guard !up else { return }
+        guard !up, !ownerStopped(since: began) else { return }
         let plain = await lastDisconnectError(m.connection).map(PlainError.from)
         error = plain?.sentence ?? "Kestrel couldn't connect."
         errorAction = plain?.action ?? .tryAgain
@@ -1038,8 +1086,10 @@ final class TunnelModel: ObservableObject {
     /// the owner connects again (the system would reconnect at once otherwise).
     func disconnect() async {
         guard let m = manager else { return }
+        // first, so a start or restart under way stops trying at once
+        ownerStoppedAt = Date()
         if onDemand, pausedUntil == nil {
-            if OnDemand.onTrusted(await currentNetwork(), trusted: trustedNetworks) == true {
+            if await onTrustedWiFi() == true {
                 // on trusted Wi-Fi the usual rules keep it off here, and
                 // bring it back once the owner is somewhere else
                 connectedByHand = false
@@ -1049,12 +1099,17 @@ final class TunnelModel: ObservableObject {
             }
         }
         stopping = true
-        ownerStoppedAt = Date()
         m.connection.stopVPNTunnel()
     }
 
     /// When the owner last turned Kestrel off.
     private(set) var ownerStoppedAt: Date?
+
+    /// The owner turned Kestrel off (or removed it) after `date`: a start
+    /// or restart under way stops trying.
+    func ownerStopped(since date: Date) -> Bool {
+        (ownerStoppedAt ?? .distantPast) >= date
+    }
 
     // MARK: - Connect automatically, except on trusted Wi-Fi
 
@@ -1072,11 +1127,11 @@ final class TunnelModel: ObservableObject {
     func setOnDemand(_ on: Bool) async {
         guard manager != nil else { return }
         let was = (onDemand, pausedUntil, connectedByHand)
-        let wifi = on && tunnelActive ? await currentNetwork() : nil
+        let trustedHere = on && tunnelActive ? await onTrustedWiFi() : false
         onDemand = on
         setPause(nil)
         // turned on while connected: leave trusted Wi-Fi alone until it next goes off
-        connectedByHand = on && tunnelActive && OnDemand.onTrusted(wifi, trusted: trustedNetworks) != false
+        connectedByHand = on && tunnelActive && trustedHere != false
         if await saveChange("change Connect automatically", { self.applyOnDemand($0) }) {
             defaults.set(on, forKey: "onDemandWanted")
         } else {
@@ -1155,7 +1210,7 @@ final class TunnelModel: ObservableObject {
     /// home turns Kestrel off as it should.
     func networkMayHaveChanged() async {
         guard connectedByHand, onDemand, pausedUntil == nil,
-              OnDemand.onTrusted(await currentNetwork(), trusted: trustedNetworks) == false else { return }
+              await onTrustedWiFi() == false else { return }
         connectedByHand = false
         await saveChange("put Connect automatically back") { self.applyOnDemand($0) }
     }
@@ -1260,6 +1315,8 @@ final class TunnelModel: ObservableObject {
         // find no device to save, and no copy to rebuild it from
         device = nil
         keyStore.delete()
+        configTask?.cancel()
+        ownerStoppedAt = Date()
         // a save in flight finishes first, so the removal comes after it
         _ = await waitForInstall()
         guard let m = manager else { return }

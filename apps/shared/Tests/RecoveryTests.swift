@@ -97,10 +97,11 @@ final class RecoveryTests: XCTestCase {
     }
 
     func testTrustedWiFiIsKnownOnlyWhenTheSystemNamesIt() {
-        XCTAssertEqual(OnDemand.onTrusted("Home", trusted: ["Home", "Studio"]), true)
-        XCTAssertEqual(OnDemand.onTrusted("Cafe", trusted: ["Home"]), false)
-        XCTAssertNil(OnDemand.onTrusted(nil, trusted: ["Home"]), "the Wi-Fi's name is unknown")
-        XCTAssertEqual(OnDemand.onTrusted(nil, trusted: []), false, "nothing is trusted")
+        XCTAssertEqual(OnDemand.onTrusted("Home", onWiFi: true, trusted: ["Home", "Studio"]), true)
+        XCTAssertEqual(OnDemand.onTrusted("Cafe", onWiFi: true, trusted: ["Home"]), false)
+        XCTAssertNil(OnDemand.onTrusted(nil, onWiFi: true, trusted: ["Home"]), "on Wi-Fi whose name is unknown")
+        XCTAssertEqual(OnDemand.onTrusted(nil, onWiFi: false, trusted: ["Home"]), false, "cellular or Ethernet is never trusted")
+        XCTAssertEqual(OnDemand.onTrusted(nil, onWiFi: true, trusted: []), false, "nothing is trusted")
     }
 
     func testATunnelWhoseEngineCantRedialIsRestartedAfterANetworkChange() {
@@ -238,6 +239,20 @@ final class RecoveryTests: XCTestCase {
         let ok = await Reconnector.restart(c, sleep: { _ in await c.tick() })
         XCTAssertFalse(ok)
         XCTAssertEqual(c.events.filter { $0 == "start" }.count, 3)
+    }
+
+    @MainActor
+    func testTurningOffDuringAStartIsNotUndone() async {
+        // the owner turns Kestrel off while the first start is failing
+        let c = FakeConnection(status: .disconnected)
+        c.starts = [.failsAtOnce, .connects]
+        var turnedOff = false
+        let ok = await Reconnector.ensureUp(c, sleep: { _ in
+            await c.tick()
+            await MainActor.run { if c.events.count == 1 { turnedOff = true } }
+        }, keepGoing: { !turnedOff })
+        XCTAssertFalse(ok)
+        XCTAssertEqual(c.events, ["start"], "no second start once the owner turned it off")
     }
 
     @MainActor
