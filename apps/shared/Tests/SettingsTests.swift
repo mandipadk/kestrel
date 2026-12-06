@@ -111,4 +111,19 @@ final class SettingsTests: XCTestCase {
         XCTAssertEqual((list[0]["disguise_addrs"] as? [String])?.first, "127.0.0.1:443")
         XCTAssertNil(list[1]["disguise_addrs"], "an exit without a disguise gets nothing")
     }
+
+    func testTunnelFollowsTheEnginesDisguisedAddresses() {
+        let exits: [[String: Any]] = [["city": "Chicago", "endpoint": "192.0.2.1:443", "disguise": "wss://old.example.dev/a"],
+                                      ["city": "Frankfurt", "endpoint": "192.0.2.2:443"]]
+        XCTAssertEqual(Engine.disguiseURLs(exits: exits), ["Chicago": "wss://old.example.dev/a"])
+        let next = Engine.exits(exits, withDisguises: ["chicago": "wss://new.example.dev/a",
+                                                      "Frankfurt": "wss://fra.example.dev/b",
+                                                      "Paris": "wss://par.example.dev/c"])
+        XCTAssertEqual(next.count, 3)
+        XCTAssertEqual(next[0]["disguise"] as? String, "wss://new.example.dev/a")
+        XCTAssertEqual(next[0]["endpoint"] as? String, "192.0.2.1:443", "the rest of a known exit stays")
+        XCTAssertEqual(next[1]["disguise"] as? String, "wss://fra.example.dev/b")
+        XCTAssertEqual(next[2]["city"] as? String, "Paris")
+        XCTAssertEqual(Engine.disguiseURLs(exits: next).count, 3)
+    }
 }

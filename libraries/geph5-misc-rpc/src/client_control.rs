@@ -70,12 +70,17 @@ pub trait ControlProtocol {
     /// `request` is "status", "shield-pause" or "shield-resume".
     async fn kestrel_exit(&self, request: String) -> Result<serde_json::Value, String>;
     /// Kestrel: for the apps on wake and when the network changes. Takes
-    /// `{"reason": "wake" | "path" | ..., "disguise_addrs": {"<city>":
-    /// ["ip:port", ...]}}` (both optional): replaces each named exit's
-    /// looked-up disguised addresses with the ones given (the tunnel looks
-    /// them up outside its own resolver), closes every session, dials again
-    /// without waiting out the retry backoff, and rechecks which exit is
-    /// fastest. Answers `{"closed_sessions": n, "disguise_addrs_set": [city]}`.
+    /// `{"reason": "wake" | "network-change" | "retry" | ..., "disguise_addrs":
+    /// {"<city>": ["ip:port", ...]}, "disguise_urls": {"<city>": "wss://..."}}`
+    /// (all optional): replaces each named exit's looked-up disguised
+    /// addresses with the ones given (the tunnel looks them up outside its
+    /// own resolver; `disguise_urls` names what each city's were looked up
+    /// for, and stale ones are refused), dials again without waiting out the
+    /// retry backoff, and rechecks which exit is fastest. "wake" checks every
+    /// session answers and closes the ones that don't; any other reason
+    /// closes every session. Answers `{"closed_sessions": n,
+    /// "disguise_addrs_set": [city], "errors": [text], "disguises":
+    /// {"<city>": "wss://..."}}`.
     async fn kestrel_network_changed(
         &self,
         change: serde_json::Value,

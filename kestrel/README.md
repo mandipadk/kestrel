@@ -50,11 +50,13 @@ No Geph broker, no Geph account, no paid plan.
   (`{"state": "Connecting", "reason": "This device's clock is 7 minutes off (fast)",
   "last_refusal": {"reason", "exit", "exit_time", "device_time", "message", "at"}}`).
 - **Network-change call.** The apps call the engine's `kestrel_network_changed` control method
-  on wake and on a network change, with params `[{"reason": "wake" | "path" | ...,
-  "disguise_addrs": {"<city>": ["ip:port", ...]}}]` (both fields optional): it replaces those
-  exits' looked-up disguised addresses, closes every session, drops the retry backoff, and
-  rechecks which exit is fastest a few seconds later. Answer: `{"closed_sessions": n,
-  "disguise_addrs_set": [city, ...]}`.
+  on wake and on a network change, with params `[{"reason": "wake" | "network-change" |
+  "retry", "disguise_addrs": {"<city>": ["ip:port", ...]}, "disguise_urls": {"<city>":
+  "wss://..."}}]` (all fields optional): it replaces those exits' looked-up disguised addresses
+  (refusing ones looked up for a disguised address the exit no longer has), closes every
+  session (on a wake, only those that stop answering), drops the retry backoff, and rechecks
+  which exit is fastest a few seconds later. Answer: `{"closed_sessions": n,
+  "disguise_addrs_set": [city, ...], "errors": [...], "disguises": {"<city>": "wss://..."}}`.
 - **Apps.** iPhone and Mac (SwiftUI, shared code in `apps/shared`), with Shield, the link
   state, connect-automatically except on trusted Wi-Fi, and setup by `kestrel1:` link or code.
   The iPhone app (packet-tunnel app extension) goes to TestFlight. The Mac app is a menu bar

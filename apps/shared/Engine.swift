@@ -181,20 +181,52 @@ enum Engine {
     /// The engine's method for "the network changed (or the device woke):
     /// drop sessions that may be dead and dial again now", given the
     /// disguised addresses looked up afresh on the new network. Params:
-    /// `[{"reason", "disguise_addrs": {"<city>": ["ip:port"]}}]`; the engine
-    /// answers `{closed_sessions, disguise_addrs_set, errors}`. An engine
-    /// without it answers "method not found" and `networkChanged` returns false.
+    /// `[{"reason", "disguise_addrs": {"<city>": ["ip:port"]},
+    /// "disguise_urls": {"<city>": "wss://..."}}]`; the engine answers
+    /// `{closed_sessions, disguise_addrs_set, errors, disguises}`. An engine
+    /// without it answers "method not found" and `networkChanged` returns nil.
     static let networkChangedMethod = "kestrel_network_changed"
 
     /// Tells the engine the network changed (see `networkChangedMethod`).
-    /// `disguiseAddrs`: each exit's disguised-address IPs by city. False
-    /// when the engine doesn't know the method (or isn't running).
+    /// `disguiseAddrs`: each exit's disguised-address IPs by city;
+    /// `disguiseURLs`: the disguised address each was looked up for, so the
+    /// engine can refuse a lookup for an address it has since replaced. The
+    /// engine's answer, or nil when it doesn't know the method (or isn't
+    /// running).
     @discardableResult
-    static func networkChanged(reason: String, disguiseAddrs: [String: [String]]) -> Bool {
-        switch rpc(networkChangedMethod, [["reason": reason, "disguise_addrs": disguiseAddrs]], readOnly: false) {
-        case nil, is EngineError: return false
-        default: return true
+    static func networkChanged(reason: String, disguiseAddrs: [String: [String]],
+                               disguiseURLs: [String: String] = [:]) -> [String: Any]? {
+        var change: [String: Any] = ["reason": reason, "disguise_addrs": disguiseAddrs]
+        if !disguiseURLs.isEmpty { change["disguise_urls"] = disguiseURLs }
+        switch rpc(networkChangedMethod, [change], readOnly: false) {
+        case nil, is EngineError: return nil
+        case let reply as [String: Any]: return reply
+        default: return [:]
         }
+    }
+
+    /// Each exit's disguised address by city (exits without one left out).
+    static func disguiseURLs(exits: [[String: Any]]) -> [String: String] {
+        var urls: [String: String] = [:]
+        for exit in exits {
+            if let city = exit["city"] as? String, let url = exit["disguise"] as? String { urls[city] = url }
+        }
+        return urls
+    }
+
+    /// `exits` brought up to date with the disguised addresses the engine
+    /// knows now (`disguises`, by city, from its network-change answer):
+    /// a known city's address replaced, a new city added.
+    static func exits(_ exits: [[String: Any]], withDisguises disguises: [String: String]) -> [[String: Any]] {
+        var next = exits
+        for (city, url) in disguises.sorted(by: { $0.key < $1.key }) {
+            if let i = next.firstIndex(where: { ($0["city"] as? String)?.caseInsensitiveCompare(city) == .orderedSame }) {
+                next[i]["disguise"] = url
+            } else {
+                next.append(["city": city, "disguise": url])
+            }
+        }
+        return next
     }
 
     static func recentLogs(_ count: Int) -> [String] {

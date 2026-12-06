@@ -185,8 +185,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         completionHandler()
     }
 
-    /// Sessions opened before the sleep are most likely dead: dial again now
-    /// rather than wait for them to time out.
+    /// Sessions opened before the sleep may be dead: the engine checks each
+    /// still answers now (closing the ones that don't) rather than wait for
+    /// them to time out, and dials again without waiting out its backoff.
     override func wake() {
         log.info("wake")
         queue.async { self.networkChanged("wake") }
@@ -270,7 +271,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         guard running else { return }
         let interface = physicalInterface
         let addrs = Engine.disguiseAddresses(exits: exits) { ScopedLookup.resolveAll($0, interface: interface) }
-        let accepted = Engine.networkChanged(reason: reason, disguiseAddrs: addrs)
+        let urls = Engine.disguiseURLs(exits: exits).filter { addrs[$0.key] != nil }
+        let reply = Engine.networkChanged(reason: reason, disguiseAddrs: addrs, disguiseURLs: urls)
+        let accepted = reply != nil
+        // the engine learns exits and new disguised addresses from the exits'
+        // reports: look those up next time
+        if let disguises = reply?["disguises"] as? [String: String] {
+            exits = Engine.exits(exits, withDisguises: disguises)
+        }
         lastReset = (Date(), reason, accepted)
         log.info("\(reason, privacy: .public): disguised addresses for \(addrs.count) exits; engine reset \(accepted ? "done" : "not supported", privacy: .public)")
         checkHealth()

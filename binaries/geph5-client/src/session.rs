@@ -651,6 +651,13 @@ impl SessionPool {
 }
 
 impl SessionPool {
+    /// Checks every session is still answering; one that doesn't closes.
+    fn probe_all(&self) {
+        for s in self.inner.lock().sessions.iter() {
+            s.mux.probe(crate::kestrel_exits::PING_TIMEOUT);
+        }
+    }
+
     /// Kestrel: checks every session on exit `idx` is still answering.
     fn probe_exit(&self, idx: usize) {
         for s in self.inner.lock().sessions.iter() {
@@ -675,12 +682,18 @@ static RECONNECT: CtxField<Reconnect> = |_| Reconnect {
 };
 
 /// For the apps on wake or a network change (`kestrel_network_changed`):
-/// closes every session, drops the retry backoff and early-death penalties,
-/// and (Kestrel) rechecks which exit is fastest. Returns the sessions closed.
+/// closes every session (on a wake, only the ones that stop answering: a
+/// short sleep leaves calls, SSH and downloads alive on the same network),
+/// drops the retry backoff and early-death penalties, and (Kestrel)
+/// rechecks which exit is fastest. Returns the sessions closed at once.
 pub(crate) fn reconnect(ctx: &AnyCtx<Config>, reason: &str) -> usize {
-    let closed = ctx
-        .get(SESSION_POOL)
-        .kill_where(|_| true, "reconnecting");
+    let pool = ctx.get(SESSION_POOL);
+    let closed = if reason == "wake" {
+        pool.probe_all();
+        0
+    } else {
+        pool.kill_where(|_| true, "reconnecting")
+    };
     ctx.get(EARLY_DEATHS).clear();
     let r = ctx.get(RECONNECT);
     r.epoch.fetch_add(1, Ordering::SeqCst);
@@ -2145,6 +2158,20 @@ mod tests {
         assert!(!s1.mux.is_alive() && !s2.mux.is_alive());
         assert_eq!(ctx.get(RECONNECT).epoch.load(Ordering::SeqCst), before + 1);
         assert!(pool.select_session(None, false).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_wake_keeps_sessions_that_still_answer() {
+        let ctx = test_ctx();
+        let pool = ctx.get(SESSION_POOL);
+        let (s1, _p1) = dummy_session(1, [5; 32], Instant::now());
+        pool.insert(s1.clone());
+        let before = ctx.get(RECONNECT).epoch.load(Ordering::SeqCst);
+        assert_eq!(reconnect(&ctx, "wake"), 0);
+        assert_eq!(ctx.get(RECONNECT).epoch.load(Ordering::SeqCst), before + 1);
+        // past the probe's timeout: the peer answered, so it is still open
+        tokio::time::sleep(crate::kestrel_exits::PING_TIMEOUT + Duration::from_secs(1)).await;
+        assert!(s1.mux.is_alive(), "a session that answers stays open");
     }
 
     #[tokio::test]

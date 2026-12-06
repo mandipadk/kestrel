@@ -229,15 +229,19 @@ pub fn learn(ctx: &AnyCtx<Config>, told: &serde_json::Value) {
 /// Replaces the looked-up disguised addresses of the exits named (by city)
 /// with `addrs` (the Apple tunnel looks them up outside its own resolver on
 /// a network change). Each must be "ip:port"; an empty list clears them.
-/// Returns the cities set; unknown cities are an error, so a typo shows.
+/// `looked_up`: the disguised address each city's addresses were looked up
+/// for (optional). When given, they are taken only while that exit's
+/// disguised address is still on the same host and port, so a tunnel
+/// holding an older exit list never puts another host's addresses back.
 /// Returns the cities set and what was wrong with the rest (unknown cities,
-/// addresses that aren't "ip:port", which are left out).
+/// stale lookups, addresses that aren't "ip:port", which are left out).
 pub fn set_disguise_addrs(
     ctx: &AnyCtx<Config>,
     addrs: &std::collections::BTreeMap<String, Vec<String>>,
+    looked_up: &std::collections::BTreeMap<String, String>,
 ) -> (Vec<String>, Vec<String>) {
     let list = exit_list(ctx);
-    let (next, set, errors) = with_disguise_addrs(&list, addrs);
+    let (next, set, errors) = with_disguise_addrs(&list, addrs, looked_up);
     if next != list {
         tracing::info!(cities = debug(&set), "took new disguised addresses");
         *ctx.get(LEARNT).write().unwrap() = next;
@@ -245,9 +249,19 @@ pub fn set_disguise_addrs(
     (set, errors)
 }
 
+/// Each exit's disguised address as the engine knows it now (by city), for
+/// the tunnel's next lookup.
+pub fn disguises(ctx: &AnyCtx<Config>) -> std::collections::BTreeMap<String, String> {
+    exit_list(ctx)
+        .into_iter()
+        .filter_map(|e| Some((e.city, e.disguise?)))
+        .collect()
+}
+
 fn with_disguise_addrs(
     list: &[KestrelExit],
     addrs: &std::collections::BTreeMap<String, Vec<String>>,
+    looked_up: &std::collections::BTreeMap<String, String>,
 ) -> (Vec<KestrelExit>, Vec<String>, Vec<String>) {
     let mut next = list.to_vec();
     let (mut set, mut errors) = (Vec::new(), Vec::new());
@@ -264,15 +278,25 @@ fn with_disguise_addrs(
             .take(16)
             .cloned()
             .collect();
-        let mut found = false;
+        let for_url = looked_up
+            .iter()
+            .find(|(c, _)| c.eq_ignore_ascii_case(city))
+            .map(|(_, u)| u.as_str());
+        let (mut found, mut stale) = (false, false);
         for e in next.iter_mut().filter(|e| e.city.eq_ignore_ascii_case(city)) {
-            e.disguise_addrs = good.clone();
             found = true;
+            if for_url.is_some_and(|u| !same_edge(e.disguise.as_deref(), Some(u))) {
+                stale = true;
+                continue;
+            }
+            e.disguise_addrs = good.clone();
         }
-        if found {
-            set.push(city.clone());
-        } else {
+        if !found {
             errors.push(format!("no exit in {city}"));
+        } else if stale {
+            errors.push(format!("{city}: looked up for another disguised address"));
+        } else {
+            set.push(city.clone());
         }
     }
     (next, set, errors)
@@ -746,18 +770,35 @@ mod tests {
             )])
         };
         let (next, set, errors) =
-            with_disguise_addrs(&list, &given("chicago", &["172.67.1.2:443", "[2606:4700::1]:443"]));
+            with_disguise_addrs(&list, &given("chicago", &["172.67.1.2:443", "[2606:4700::1]:443"]), &Default::default());
         assert_eq!(next[1].disguise_addrs, ["172.67.1.2:443", "[2606:4700::1]:443"]);
         assert!(next[0].disguise_addrs.is_empty());
         assert_eq!((set, errors), (vec!["chicago".to_string()], vec![]));
         // an empty list clears them
-        assert!(with_disguise_addrs(&list, &given("Chicago", &[])).0[1].disguise_addrs.is_empty());
+        assert!(with_disguise_addrs(&list, &given("Chicago", &[]), &Default::default()).0[1].disguise_addrs.is_empty());
         // a bad address is left out, the good ones still taken
         let (next, _, errors) =
-            with_disguise_addrs(&list, &given("Chicago", &["edge.example:443", "2606:4700::1", "172.67.1.3:443"]));
+            with_disguise_addrs(&list, &given("Chicago", &["edge.example:443", "2606:4700::1", "172.67.1.3:443"]), &Default::default());
         assert_eq!(next[1].disguise_addrs, ["172.67.1.3:443"]);
         assert_eq!(errors.len(), 2);
-        let (next, set, errors) = with_disguise_addrs(&list, &given("Paris", &["192.0.2.1:443"]));
+        let (next, set, errors) = with_disguise_addrs(&list, &given("Paris", &["192.0.2.1:443"]), &Default::default());
+        assert_eq!(next, list);
+        assert!(set.is_empty() && errors.len() == 1);
+    }
+
+    #[test]
+    fn addresses_looked_up_for_another_edge_are_not_taken() {
+        let mut chicago = exit("Chicago", 'b');
+        chicago.disguise = Some("wss://edge-new.example.dev/p".into());
+        let list = [exit("Frankfurt", 'a'), chicago];
+        let addrs = std::collections::BTreeMap::from([("Chicago".to_string(), vec!["172.67.1.2:443".to_string()])]);
+        let url = |u: &str| std::collections::BTreeMap::from([("chicago".to_string(), u.to_string())]);
+        // looked up for the edge the exit has now (another secret path): taken
+        let (next, set, errors) = with_disguise_addrs(&list, &addrs, &url("wss://edge-new.example.dev/q"));
+        assert_eq!(next[1].disguise_addrs, ["172.67.1.2:443"]);
+        assert_eq!((set.len(), errors.len()), (1, 0));
+        // looked up for the edge it had before: left alone, and said why
+        let (next, set, errors) = with_disguise_addrs(&list, &addrs, &url("wss://edge-old.example.dev/p"));
         assert_eq!(next, list);
         assert!(set.is_empty() && errors.len() == 1);
     }

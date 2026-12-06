@@ -268,19 +268,36 @@ impl ControlProtocol for ControlProtocolImpl {
             .collect();
         // whatever is wrong with the addresses, the reconnect still happens:
         // the network changed either way
+        // which disguised address each city's addresses were looked up for
+        // (optional; older apps don't send it)
+        let looked_up = change
+            .get("disguise_urls")
+            .and_then(|u| {
+                serde_json::from_value::<std::collections::BTreeMap<String, String>>(u.clone()).ok()
+            })
+            .unwrap_or_default();
         let (set, errors) = match change.get("disguise_addrs") {
             None | Some(Value::Null) => (vec![], vec![]),
             Some(addrs) => {
                 match serde_json::from_value::<std::collections::BTreeMap<String, Vec<String>>>(
                     addrs.clone(),
                 ) {
-                    Ok(addrs) => crate::kestrel_exits::set_disguise_addrs(&self.ctx, &addrs),
+                    Ok(addrs) => {
+                        crate::kestrel_exits::set_disguise_addrs(&self.ctx, &addrs, &looked_up)
+                    }
                     Err(e) => (vec![], vec![format!("disguise_addrs: {e}")]),
                 }
             }
         };
         let closed = crate::session::reconnect(&self.ctx, &reason);
-        Ok(json!({ "closed_sessions": closed, "disguise_addrs_set": set, "errors": errors }))
+        Ok(json!({
+            "closed_sessions": closed,
+            "disguise_addrs_set": set,
+            "errors": errors,
+            // the exits' disguised addresses as the engine knows them now, so
+            // the tunnel's next lookup is for these
+            "disguises": crate::kestrel_exits::disguises(&self.ctx),
+        }))
     }
 }
 
