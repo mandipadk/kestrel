@@ -12,16 +12,19 @@ use bytes::Bytes;
 
 use ipstack_geph::{IpStack, IpStackConfig};
 
-use std::time::Instant;
+use std::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
+};
 
 use anyctx::AnyCtx;
 use anyhow::Context;
 use futures_concurrency::future::Race as _;
-use futures_concurrency::future::TryJoin as _;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::{
-    client::CtxField, litecopy::litecopy, session::open_conn, spoof_dns::fake_dns_respond,
+    client::CtxField, litecopy::litecopy_bidirectional, session::open_conn,
+    spoof_dns::fake_dns_respond,
     taskpool::add_task,
 };
 
@@ -50,6 +53,49 @@ static VPN_CAPTURE_CHAN: CtxField<(Sender<(Bytes, Instant)>, Receiver<(Bytes, In
 static VPN_INJECT_CHAN: CtxField<(Sender<Bytes>, Receiver<Bytes>)> =
     |_| async_channel::bounded(100);
 
+/// How long a DNS flow (one per lookup's source port) may sit idle before
+/// it ends, instead of holding its memory for the stack's 10 minutes. A
+/// lookup is one query and one answer, so this is generous.
+const DNS_FLOW_IDLE: Duration = Duration::from_secs(20);
+
+/// The idle timeout for a UDP flow to `peer_port`: DNS gets `DNS_FLOW_IDLE`,
+/// other flows (calls, games, QUIC) keep the stack's.
+fn udp_idle_timeout(peer_port: u16) -> Option<Duration> {
+    (peer_port == 53).then_some(DNS_FLOW_IDLE)
+}
+
+/// When a flow last carried anything.
+struct FlowActivity {
+    start: tokio::time::Instant,
+    last_ms: AtomicU64,
+}
+
+impl FlowActivity {
+    fn new() -> Self {
+        Self {
+            start: tokio::time::Instant::now(),
+            last_ms: AtomicU64::new(0),
+        }
+    }
+
+    fn touch(&self) {
+        self.last_ms
+            .fetch_max(self.start.elapsed().as_millis() as u64, Ordering::Relaxed);
+    }
+
+    /// Returns once nothing has passed for `timeout`.
+    async fn idle_for(&self, timeout: Duration) {
+        loop {
+            let deadline =
+                self.start + Duration::from_millis(self.last_ms.load(Ordering::Relaxed)) + timeout;
+            if tokio::time::Instant::now() >= deadline {
+                return;
+            }
+            tokio::time::sleep_until(deadline).await;
+        }
+    }
+}
+
 pub async fn vpn_loop(ctx: &AnyCtx<crate::Config>) -> anyhow::Result<()> {
     let (send_captured, recv_captured) = async_channel::bounded(100);
     let (send_injected, recv_injected) = async_channel::bounded(100);
@@ -62,6 +108,9 @@ pub async fn vpn_loop(ctx: &AnyCtx<crate::Config>) -> anyhow::Result<()> {
         .kestrel_device
         .as_ref()
         .and_then(|d| d.vpn_mtu)
+        // never below IPv6's minimum: the UDP payload limit below subtracts
+        // the headers from it
+        .map(|mtu| mtu.max(1280))
         .unwrap_or(if cfg!(any(target_os = "ios", target_os = "macos")) {
             1450
         } else {
@@ -149,16 +198,7 @@ pub async fn vpn_loop(ctx: &AnyCtx<crate::Config>) -> anyhow::Result<()> {
                         }
                     };
                     tracing::trace!(peer_addr = display(peer_addr), "dialed through VPN");
-                    let (read_tunneled, write_tunneled) = tokio::io::split(tunneled);
-                    let (read_captured, write_captured) = tokio::io::split(captured);
-                    // try_join, not race: a half-close in one direction must not
-                    // drop the other; an error in either still short-circuits.
-                    (
-                        litecopy(read_tunneled, write_captured),
-                        litecopy(read_captured, write_tunneled),
-                    )
-                        .try_join()
-                        .await?;
+                    litecopy_bidirectional(tunneled, captured).await?;
                     anyhow::Ok(())
                 });
 
@@ -189,19 +229,26 @@ pub async fn vpn_loop(ctx: &AnyCtx<crate::Config>) -> anyhow::Result<()> {
                 let task = geph5_rt::spawn(async move {
                     let result: anyhow::Result<()> = async {
                         if peer_addr.port() == 53 && ctx_clone.init().spoof_dns {
-                            // fakedns handling
+                            // fakedns handling; the flow ends once idle
                             loop {
-                                let pkt = captured.recv().await?;
-                                captured.send(&fake_dns_respond(&ctx_clone, &pkt)?).await?;
+                                let Ok(pkt) =
+                                    tokio::time::timeout(DNS_FLOW_IDLE, captured.recv()).await
+                                else {
+                                    break;
+                                };
+                                captured.send(&fake_dns_respond(&ctx_clone, &pkt?)?).await?;
                             }
+                            anyhow::Ok(())
                         } else {
                             let tunneled =
                                 open_conn(&ctx_clone, "udp", &peer_addr.to_string()).await?;
                             let (mut read_tunneled, mut write_tunneled) =
                                 tokio::io::split(tunneled);
+                            let activity = FlowActivity::new();
                             let up_loop = async {
                                 loop {
                                     let to_up = captured.recv().await?;
+                                    activity.touch();
                                     write_tunneled
                                         .write_all(&(to_up.len() as u16).to_le_bytes())
                                         .await?;
@@ -211,19 +258,32 @@ pub async fn vpn_loop(ctx: &AnyCtx<crate::Config>) -> anyhow::Result<()> {
                                 #[allow(unreachable_code)]
                                 anyhow::Ok(())
                             };
+                            let udp_headers = if local_addr.is_ipv4() { 28 } else { 48 };
+                            let max_payload = usize::from(mtu) - udp_headers;
                             let dn_loop = async {
+                                let mut buf = Vec::new();
                                 loop {
                                     let mut len_buf = [0u8; 2];
                                     read_tunneled.read_exact(&mut len_buf).await?;
                                     let len = u16::from_le_bytes(len_buf) as usize;
-                                    let mut buf = vec![0u8; len];
+                                    buf.resize(len, 0);
                                     read_tunneled.read_exact(&mut buf).await?;
-                                    captured.send(&buf).await?;
+                                    activity.touch();
+                                    if len <= max_payload {
+                                        captured.send(&buf).await?;
+                                    }
                                 }
                                 #[allow(unreachable_code)]
                                 anyhow::Ok(())
                             };
-                            (up_loop, dn_loop).race().await
+                            let idle = async {
+                                match udp_idle_timeout(peer_addr.port()) {
+                                    Some(timeout) => activity.idle_for(timeout).await,
+                                    None => std::future::pending().await,
+                                }
+                                anyhow::Ok(())
+                            };
+                            (up_loop, dn_loop, idle).race().await
                         }
                     }
                     .await;
@@ -252,5 +312,38 @@ pub async fn vpn_loop(ctx: &AnyCtx<crate::Config>) -> anyhow::Result<()> {
                 tracing::warn!("captured an UnknownNetwork")
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_dns_flows_get_the_short_idle_timeout() {
+        assert_eq!(udp_idle_timeout(53), Some(DNS_FLOW_IDLE));
+        assert!(DNS_FLOW_IDLE <= Duration::from_secs(30));
+        assert_eq!(udp_idle_timeout(443), None);
+        assert_eq!(udp_idle_timeout(3478), None);
+    }
+
+    #[tokio::test]
+    async fn a_flow_ends_once_idle_and_not_while_used() {
+        let activity = FlowActivity::new();
+        let start = tokio::time::Instant::now();
+        let idle = activity.idle_for(Duration::from_millis(300));
+        tokio::pin!(idle);
+        // used every 100 ms for 600 ms: never idle
+        for _ in 0..6 {
+            tokio::select! {
+                _ = &mut idle => panic!("a flow in use was taken for idle"),
+                _ = tokio::time::sleep(Duration::from_millis(100)) => activity.touch(),
+            }
+        }
+        // then left alone: ends 300 ms after the last use
+        idle.await;
+        let took = start.elapsed();
+        assert!(took >= Duration::from_millis(880), "{took:?}");
+        assert!(took < Duration::from_millis(1500), "{took:?}");
     }
 }

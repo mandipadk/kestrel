@@ -41,7 +41,7 @@ use crate::database::{
         self, get_user_info, issue_auth_token, register_secret, valid_auth_token,
         validate_credential,
     },
-    bandwidth::consume_bw,
+    bandwidth::issue_bw_token,
     bridges::query_bridges,
     exits::{ExitRow, ExitRowWithMetadata, insert_exit, insert_exit_metadata},
     free_voucher::{delete_free_voucher, get_free_voucher},
@@ -585,13 +585,13 @@ impl BrokerProtocol for BrokerImpl {
             .map_err(|_| AuthError::RateLimited)?
             .ok_or(AuthError::Forbidden)?;
 
-        consume_bw(id, 10).await.map_err(|e| {
+        issue_bw_token(id, 10, &blind_token).await.map_err(|e| {
+            if e.is::<mizaru2::Error>() {
+                return AuthError::Forbidden;
+            }
             tracing::warn!(err = debug(e), id, "failed to get bw token");
             AuthError::RateLimited
-        })?;
-
-        let sig = BW_MIZARU_SK.blind_sign(&blind_token);
-        Ok(sig)
+        })
     }
 
     async fn get_connect_token(
@@ -649,7 +649,8 @@ impl BrokerProtocol for BrokerImpl {
             AccountLevel::Free => &FREE_MIZARU_SK,
             AccountLevel::Plus => &PLUS_MIZARU_SK,
         }
-        .blind_sign(epoch, &blind_token);
+        .blind_sign(epoch, &blind_token)
+        .map_err(|_| AuthError::Forbidden)?;
         tracing::debug!(elapsed = debug(start.elapsed()), "blind signing done");
         Ok(signed)
     }
@@ -665,7 +666,7 @@ impl BrokerProtocol for BrokerImpl {
             .collect();
         let exit_list = ExitList {
             all_exits,
-            city_names: serde_yaml::from_str(include_str!("city_names.yaml")).unwrap(),
+            city_names: serde_saphyr::from_str(include_str!("city_names.yaml")).unwrap(),
         };
         Ok(StdcodeSigned::new(
             exit_list,
@@ -688,7 +689,7 @@ impl BrokerProtocol for BrokerImpl {
             .collect();
         let exit_list = ExitList {
             all_exits,
-            city_names: serde_yaml::from_str(include_str!("city_names.yaml")).unwrap(),
+            city_names: serde_saphyr::from_str(include_str!("city_names.yaml")).unwrap(),
         };
         Ok(StdcodeSigned::new(
             exit_list,

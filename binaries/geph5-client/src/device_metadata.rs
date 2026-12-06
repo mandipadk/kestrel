@@ -3,8 +3,8 @@ use std::time::Duration;
 
 use anyctx::AnyCtx;
 use anyhow::Context;
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 
 use tokio::sync::Semaphore;
 
@@ -30,7 +30,7 @@ pub async fn get_device_metadata(ctx: &AnyCtx<Config>) -> anyhow::Result<DeviceM
 }
 
 async fn get_ip_address(ctx: &AnyCtx<Config>) -> anyhow::Result<String> {
-    let today = Utc::now().date_naive().to_string();
+    let today = OffsetDateTime::now_utc().date().to_string();
     let cache_key = format!("device_ip_address_redacted_{}", today);
 
     if let Ok(Some(cached_data)) = database::db_read(ctx, &cache_key).await {

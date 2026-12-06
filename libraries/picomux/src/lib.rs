@@ -11,7 +11,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     task::Poll,
     time::{Duration, Instant},
@@ -27,7 +27,7 @@ use bytes::Bytes;
 use frame::{CMD_FIN, CMD_MORE, CMD_NOP, CMD_PING, CMD_PONG, CMD_PSH, CMD_SYN, Frame};
 use futures_concurrency::future::Race;
 use futures_util::{FutureExt, future::Shared};
-use geph5_rt::{Task, TaskReaper, TimeoutExt, pooled_read, spawn};
+use geph5_rt::{Task, TaskReaper, pooled_read, spawn};
 use outgoing::Outgoing;
 use parking_lot::Mutex;
 use pin_project::pin_project;
@@ -49,12 +49,92 @@ pub struct LivenessConfig {
     pub timeout: Duration,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PingStats {
+    pub seq: u64,
+    pub last: Duration,
+    pub srtt: Duration,
+    pub jitter: Duration,
+}
+
+impl PingStats {
+    /// Updates a Jacobson EWMA RTT/jitter estimator with a new sample
+    /// (`alpha = 1/4`, `beta = 1/2` for responsive tracking).
+    pub fn record(slot: &mut Option<Self>, sample: Duration) {
+        match slot {
+            Some(stats) => {
+                let diff = stats.srtt.abs_diff(sample);
+                stats.srtt = Duration::from_secs_f64(
+                    stats.srtt.as_secs_f64() * 0.75 + sample.as_secs_f64() * 0.25,
+                );
+                stats.jitter = Duration::from_secs_f64(
+                    stats.jitter.as_secs_f64() * 0.5 + diff.as_secs_f64() * 0.5,
+                );
+                stats.last = sample;
+                stats.seq = stats.seq.wrapping_add(1);
+            }
+            None => {
+                *slot = Some(Self {
+                    seq: 1,
+                    last: sample,
+                    srtt: sample,
+                    jitter: Duration::ZERO,
+                });
+            }
+        }
+    }
+}
+
 impl Default for LivenessConfig {
     fn default() -> Self {
         Self {
             ping_interval: Duration::from_secs(1800),
             timeout: Duration::from_secs(30),
         }
+    }
+}
+
+/// When the mux last heard anything from the peer. Any frame proves the peer
+/// is alive, so a busy session never needs its pong to get through.
+struct RxClock {
+    epoch: Instant,
+    last_rx_ms: AtomicU64,
+}
+
+impl RxClock {
+    fn new() -> Self {
+        Self {
+            epoch: Instant::now(),
+            last_rx_ms: AtomicU64::new(0),
+        }
+    }
+
+    fn heard(&self) {
+        let now = self.epoch.elapsed().as_millis() as u64;
+        self.last_rx_ms.fetch_max(now, Ordering::Relaxed);
+    }
+
+    /// Changes whenever something is heard.
+    fn mark(&self) -> u64 {
+        self.last_rx_ms.load(Ordering::Relaxed)
+    }
+
+    fn quiet_for(&self) -> Duration {
+        self.epoch
+            .elapsed()
+            .saturating_sub(Duration::from_millis(self.mark()))
+    }
+}
+
+/// A probe skips its ping when the peer was heard this recently.
+const PROBE_FRESH: Duration = Duration::from_millis(500);
+
+/// The timeout for a probe: at least `requested`, and never less than a few
+/// round trips on this mux as measured, so a slow link isn't taken for dead.
+fn probe_timeout(requested: Duration, stats: Option<PingStats>) -> Duration {
+    match stats {
+        Some(stats) => requested.max(stats.srtt * 3 + stats.jitter * 4),
+        None => requested,
     }
 }
 
@@ -65,10 +145,14 @@ pub struct PicoMux {
     recv_accepted: async_channel::Receiver<Stream>,
     send_liveness: async_channel::Sender<LivenessConfig>,
     liveness: LivenessConfig,
+    send_probe: async_channel::Sender<Duration>,
+    misses: Arc<AtomicU32>,
 
-    last_ping: Arc<Mutex<Option<Duration>>>,
+    ping_stats: Arc<Mutex<Option<PingStats>>>,
 
     debloat: Arc<AtomicBool>,
+    killed: Arc<AtomicBool>,
+    kill_tx: Mutex<Option<oneshot::Sender<std::io::Error>>>,
 }
 
 impl PicoMux {
@@ -82,8 +166,12 @@ impl PicoMux {
         let (send_liveness, recv_liveness) = async_channel::unbounded();
         let liveness = LivenessConfig::default();
         send_liveness.try_send(liveness).unwrap();
-        let last_ping = Arc::new(Mutex::new(None));
+        let (send_probe, recv_probe) = async_channel::unbounded();
+        let misses = Arc::new(AtomicU32::new(1));
+        let ping_stats = Arc::new(Mutex::new(None));
         let debloat: Arc<AtomicBool> = Arc::new(Default::default());
+        let killed = Arc::new(AtomicBool::new(false));
+        let (kill_tx, kill_rx) = oneshot::channel();
         let task = spawn(
             picomux_inner(
                 read,
@@ -91,8 +179,11 @@ impl PicoMux {
                 send_accepted,
                 recv_open_req,
                 recv_liveness,
-                last_ping.clone(),
+                recv_probe,
+                misses.clone(),
+                ping_stats.clone(),
                 debloat.clone(),
+                kill_rx,
             )
             .map(Arc::new),
         )
@@ -104,15 +195,28 @@ impl PicoMux {
 
             send_liveness,
             liveness,
+            send_probe,
+            misses,
 
-            last_ping,
+            ping_stats,
             debloat,
+            killed,
+            kill_tx: Mutex::new(Some(kill_tx)),
         }
     }
 
     /// Returns whether the mux is alive.
     pub fn is_alive(&self) -> bool {
-        self.task.peek().is_none()
+        !self.killed.load(Ordering::Acquire) && self.task.peek().is_none()
+    }
+
+    /// Forcibly terminates the mux with the given error, tearing down all
+    /// streams and waking any `wait_until_dead` / `open` / `accept` callers.
+    pub fn kill(&self, err: std::io::Error) {
+        self.killed.store(true, Ordering::Release);
+        if let Some(tx) = self.kill_tx.lock().take() {
+            let _ = tx.send(err);
+        }
     }
 
     /// Returns whether debloat mode is on. Turning on debloat mode activates a **receive-side** anti-bufferbloat algorithm.
@@ -136,6 +240,21 @@ impl PicoMux {
         let _ = self.send_liveness.try_send(liveness);
     }
 
+    /// How many pings in a row may go unanswered, while nothing else arrives
+    /// from the peer either, before the mux counts as dead (default 1). A
+    /// missed ping is sent again at once.
+    pub fn set_liveness_misses(&self, misses: u32) {
+        self.misses.store(misses.max(1), Ordering::Relaxed);
+    }
+
+    /// Checks now that the peer is still there: unless it was heard in the
+    /// last second, sends a ping, and kills the mux if neither the pong nor
+    /// anything else arrives within `timeout` (stretched to a few measured
+    /// round trips on a slow link). Returns at once; probes in flight merge.
+    pub fn probe(&self, timeout: Duration) {
+        let _ = self.send_probe.try_send(timeout);
+    }
+
     /// Accepts a new stream from the peer.
     pub async fn accept(&self) -> std::io::Result<Stream> {
         let err = self.wait_error();
@@ -151,15 +270,16 @@ impl PicoMux {
 
     /// Reads the latency from the last successful ping.
     pub fn last_latency(&self) -> Option<Duration> {
-        *self.last_ping.lock()
+        self.ping_stats.lock().map(|stats| stats.last)
+    }
+
+    /// Reads smoothed RTT and jitter statistics from successful pings.
+    pub fn ping_stats(&self) -> Option<PingStats> {
+        *self.ping_stats.lock()
     }
 
     /// Opens a new stream to the peer, putting the given metadata in the stream.
     pub async fn open(&self, metadata: &[u8]) -> std::io::Result<Stream> {
-        {
-            tracing::debug!("forcing a ping based on open");
-            let _ = self.send_liveness.try_send(self.liveness);
-        }
         let (send, recv) = oneshot::channel();
         let _ = self
             .send_open_req
@@ -196,9 +316,13 @@ async fn picomux_inner(
     send_accepted: async_channel::Sender<Stream>,
     mut recv_open_req: Receiver<(Bytes, oneshot::Sender<Stream>)>,
     recv_liveness: async_channel::Receiver<LivenessConfig>,
-    last_ping: Arc<Mutex<Option<Duration>>>,
+    recv_probe: async_channel::Receiver<Duration>,
+    misses: Arc<AtomicU32>,
+    ping_stats: Arc<Mutex<Option<PingStats>>>,
     debloat: Arc<AtomicBool>,
+    kill_rx: oneshot::Receiver<std::io::Error>,
 ) -> Result<Infallible, std::io::Error> {
+    let rx_clock = RxClock::new();
     let reaper = TaskReaper::new();
     let mut inner_read = BufReader::with_capacity(MSS * 4, read);
 
@@ -363,42 +487,175 @@ async fn picomux_inner(
 
     // process pings
     let ping_loop = async {
+        enum Event {
+            Tick,
+            Config(LivenessConfig),
+            Probe(Duration),
+        }
         let mut lc: Option<LivenessConfig> = None;
         loop {
+            // A ping is due once nothing at all has come from the peer for a
+            // whole interval: traffic already proves it is there.
             let tick = async {
                 if let Some(lc) = lc {
-                    tokio::time::sleep(lc.ping_interval).await;
-                    Ok(lc)
+                    loop {
+                        let quiet = rx_clock.quiet_for();
+                        if quiet >= lc.ping_interval {
+                            break Event::Tick;
+                        }
+                        tokio::time::sleep(lc.ping_interval - quiet).await;
+                    }
                 } else {
                     futures_util::future::pending().await
                 }
             };
-            if let Ok(info) = (tick, recv_liveness.recv()).race().await {
-                lc = Some(info);
-                let ping_body = serde_json::to_vec(&PingInfo {
-                    next_ping_in_ms: info.ping_interval.as_millis() as _,
-                })
-                .unwrap();
-                outgoing.enqueue(Frame {
+            let config = async {
+                match recv_liveness.recv().await {
+                    Ok(info) => Event::Config(info),
+                    Err(_) => futures_util::future::pending().await,
+                }
+            };
+            let probe = async {
+                match recv_probe.recv().await {
+                    Ok(timeout) => Event::Probe(timeout),
+                    Err(_) => futures_util::future::pending().await,
+                }
+            };
+            let event = (tick, config, probe).race().await;
+            let (mut timeout, allowed_misses) = match event {
+                Event::Config(mut info) => {
+                    while let Ok(newer) = recv_liveness.try_recv() {
+                        info = newer;
+                    }
+                    lc = Some(info);
+                    (info.timeout, misses.load(Ordering::Relaxed).max(1))
+                }
+                Event::Tick => {
+                    let lc = lc.expect("ticks only with a config");
+                    (lc.timeout, misses.load(Ordering::Relaxed).max(1))
+                }
+                Event::Probe(mut requested) => {
+                    while let Ok(other) = recv_probe.try_recv() {
+                        requested = requested.min(other);
+                    }
+                    if rx_clock.quiet_for() < PROBE_FRESH {
+                        continue;
+                    }
+                    (probe_timeout(requested, *ping_stats.lock()), 1)
+                }
+            };
+            let ping_body: Bytes = serde_json::to_vec(&PingInfo {
+                next_ping_in_ms: lc.map(|lc| lc.ping_interval.as_millis() as _).unwrap_or(0),
+            })
+            .unwrap()
+            .into();
+            // a pong from an earlier, missed ping would make this one look quick
+            while recv_pong.try_recv().is_ok() {}
+            let send_ping = || {
+                outgoing.enqueue_priority(Frame {
                     header: Header {
                         version: 1,
                         command: CMD_PING,
                         body_len: ping_body.len() as _,
                         stream_id: 0,
                     },
-                    body: ping_body.into(),
-                });
-                let start = Instant::now();
-                if recv_pong.recv().timeout(info.timeout).await.is_none() {
-                    return Err(std::io::Error::new(
-                        ErrorKind::TimedOut,
-                        "ping-pong timed out",
-                    ));
+                    body: ping_body.clone(),
+                })
+            };
+            let start = Instant::now();
+            let mut heard_before = rx_clock.mark();
+            // Unanswered pings are sent again every `timeout`; the mux dies
+            // when the last allowed one goes unanswered and nothing else has
+            // come from the peer either. A probe meanwhile can bring that
+            // moment forward.
+            let mut resend_at = start + timeout;
+            let mut dead_at = start + timeout * allowed_misses;
+            let mut resent = false;
+            send_ping();
+            loop {
+                enum Wait {
+                    Pong,
+                    Timer,
+                    Probe(Duration),
+                    Config(LivenessConfig),
                 }
-                tracing::info!(latency = debug(start.elapsed()), "PONG received");
-                last_ping.lock().replace(start.elapsed());
-            } else {
-                return futures_util::future::pending().await;
+                let pong = async {
+                    match recv_pong.recv().await {
+                        Ok(()) => Wait::Pong,
+                        Err(_) => futures_util::future::pending().await,
+                    }
+                };
+                let timer = async {
+                    tokio::time::sleep_until(resend_at.min(dead_at).into()).await;
+                    Wait::Timer
+                };
+                let probe = async {
+                    match recv_probe.recv().await {
+                        Ok(timeout) => Wait::Probe(timeout),
+                        Err(_) => futures_util::future::pending().await,
+                    }
+                };
+                let config = async {
+                    match recv_liveness.recv().await {
+                        Ok(info) => Wait::Config(info),
+                        Err(_) => futures_util::future::pending().await,
+                    }
+                };
+                let waited = (pong, timer, probe, config).race().await;
+                match waited {
+                    Wait::Config(mut info) => {
+                        // set while this ping was out: time it (and a fresh
+                        // one) by the new settings
+                        while let Ok(newer) = recv_liveness.try_recv() {
+                            info = newer;
+                        }
+                        lc = Some(info);
+                        timeout = info.timeout;
+                        let now = Instant::now();
+                        resend_at = now + timeout;
+                        dead_at = dead_at
+                            .min(now + timeout * misses.load(Ordering::Relaxed).max(1));
+                        send_ping();
+                        resent = true;
+                    }
+                    Wait::Pong => {
+                        if !resent {
+                            let elapsed = start.elapsed();
+                            tracing::debug!(latency = debug(elapsed), "PONG received");
+                            PingStats::record(&mut ping_stats.lock(), elapsed);
+                        }
+                        break;
+                    }
+                    Wait::Probe(requested) => {
+                        if rx_clock.quiet_for() >= PROBE_FRESH {
+                            // only what comes after the probe proves the
+                            // peer is there now: send a fresh ping for it
+                            let by = Instant::now() + probe_timeout(requested, *ping_stats.lock());
+                            dead_at = dead_at.min(by);
+                            heard_before = rx_clock.mark();
+                            send_ping();
+                            resent = true;
+                        }
+                    }
+                    Wait::Timer => {
+                        if rx_clock.mark() != heard_before {
+                            // no pong yet, but the peer is sending: it is there
+                            tracing::debug!("ping unanswered, but the peer is sending");
+                            break;
+                        }
+                        let now = Instant::now();
+                        if now >= dead_at {
+                            return Err(std::io::Error::new(
+                                ErrorKind::TimedOut,
+                                "ping-pong timed out",
+                            ));
+                        }
+                        tracing::debug!("ping unanswered; sending another");
+                        send_ping();
+                        resent = true;
+                        resend_at = now + timeout;
+                    }
+                }
             }
         }
     };
@@ -406,6 +663,7 @@ async fn picomux_inner(
     let read_loop = async {
         loop {
             let frame = Frame::read(&mut inner_read).await?;
+            rx_clock.heard();
             let stream_id = frame.header.stream_id;
             tracing::trace!(
                 command = frame.header.command,
@@ -460,10 +718,11 @@ async fn picomux_inner(
                         "responding to a PING"
                     );
 
-                    outgoing.enqueue(Frame::new_empty(0, CMD_PONG))
+                    // ahead of queued data, so a busy stream can't hold it up
+                    outgoing.enqueue_priority(Frame::new_empty(0, CMD_PONG))
                 }
                 CMD_PONG => {
-                    let _ = send_pong.send(()).await;
+                    let _ = send_pong.try_send(());
                 }
                 other => {
                     return Err(std::io::Error::new(
@@ -474,7 +733,13 @@ async fn picomux_inner(
             }
         }
     };
-    let result = (open_req_loop, ping_loop, read_loop).race().await;
+    let kill_fut = async {
+        match kill_rx.await {
+            Ok(err) => Err(err),
+            Err(_) => futures_util::future::pending().await,
+        }
+    };
+    let result = (open_req_loop, ping_loop, read_loop, kill_fut).race().await;
     if let Err(e) = &result {
         tracing::warn!(
             err = %e,
@@ -607,7 +872,7 @@ impl sillad::Pipe for Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use geph5_rt::block_on;
+    use geph5_rt::{TimeoutExt, block_on};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tracing_test::traced_test;
 
@@ -643,6 +908,239 @@ mod tests {
                 assert_eq!(buf, b"Hello, world!");
             };
             (a_proc, b_proc).race().await
+        })
+    }
+
+    #[test]
+    fn test_ping_stats_ewma() {
+        let mut slot = None;
+        PingStats::record(&mut slot, Duration::from_millis(100));
+        let first = slot.unwrap();
+        assert_eq!(first.seq, 1);
+        assert_eq!(first.last, Duration::from_millis(100));
+        assert_eq!(first.srtt, Duration::from_millis(100));
+        assert_eq!(first.jitter, Duration::ZERO);
+
+        PingStats::record(&mut slot, Duration::from_millis(180));
+        let second = slot.unwrap();
+        assert_eq!(second.seq, 2);
+        assert_eq!(second.last, Duration::from_millis(180));
+        // srtt = 0.75 * 100 + 0.25 * 180 = 120ms
+        assert_eq!(second.srtt, Duration::from_millis(120));
+        // jitter = 0.5 * 0 + 0.5 * |180 - 100| = 40ms
+        assert_eq!(second.jitter, Duration::from_millis(40));
+    }
+
+    #[test]
+    fn test_picomux_kill_marks_dead_and_tears_down_streams() {
+        block_on(async move {
+            let (picomux_a, _picomux_b) = setup_picomux_pair().await;
+            assert!(picomux_a.is_alive());
+
+            let mut stream = picomux_a.open(b"hung").await.unwrap();
+
+            picomux_a.kill(std::io::Error::new(
+                ErrorKind::TimedOut,
+                "tunnel open timed out",
+            ));
+            // Immediately visible before polling.
+            assert!(!picomux_a.is_alive());
+            // Idempotent on repeated calls.
+            picomux_a.kill(std::io::Error::other("ignored second kill"));
+
+            let err = picomux_a
+                .wait_until_dead()
+                .timeout(Duration::from_secs(1))
+                .await
+                .expect("wait_until_dead should resolve promptly")
+                .unwrap_err();
+            assert!(err.to_string().contains("tunnel open timed out"));
+
+            // Existing open streams are torn down (EOF/error) immediately.
+            let mut buf = [0u8; 8];
+            let read_res = stream
+                .read(&mut buf)
+                .timeout(Duration::from_secs(1))
+                .await
+                .expect("stream read should unblock after kill");
+            assert!(matches!(read_res, Ok(0) | Err(_)));
+        })
+    }
+
+    /// A mux whose peer is played by the test: returns the mux and the
+    /// peer's raw ends (frames the mux sends, and a writer for frames to it).
+    fn raw_peer() -> (
+        PicoMux,
+        tokio::io::DuplexStream,
+        tokio::io::DuplexStream,
+    ) {
+        let (mux_write, peer_read) = tokio::io::duplex(1 << 16);
+        let (peer_write, mux_read) = tokio::io::duplex(1 << 16);
+        (PicoMux::new(mux_read, mux_write), peer_read, peer_write)
+    }
+
+    /// Reads the peer's side and counts the pings the mux sends.
+    async fn count_pings(mut peer_read: tokio::io::DuplexStream, pings: Arc<AtomicU64>) {
+        while let Ok(frame) = Frame::read(&mut peer_read).await {
+            if frame.header.command == CMD_PING {
+                pings.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[test]
+    fn a_peer_that_keeps_sending_is_alive_without_its_pong() {
+        block_on(async move {
+            let (mut mux, peer_read, mut peer_write) = raw_peer();
+            mux.set_liveness(LivenessConfig {
+                ping_interval: Duration::from_millis(100),
+                timeout: Duration::from_millis(300),
+            });
+            let pings = Arc::new(AtomicU64::new(0));
+            let _reader = spawn(count_pings(peer_read, pings.clone()));
+            // the peer never answers a ping (its pong is stuck behind a busy
+            // download), but frames keep coming
+            let _busy = spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    if peer_write
+                        .write_all(&Frame::new_empty(0, CMD_NOP).bytes())
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert!(mux.is_alive(), "a busy peer was taken for dead");
+            assert!(pings.load(Ordering::Relaxed) >= 1, "no ping was sent");
+        })
+    }
+
+    #[test]
+    fn a_silent_peer_dies_after_the_allowed_misses() {
+        block_on(async move {
+            let (mut mux, peer_read, _peer_write) = raw_peer();
+            mux.set_liveness_misses(3);
+            mux.set_liveness(LivenessConfig {
+                ping_interval: Duration::from_millis(100),
+                timeout: Duration::from_millis(150),
+            });
+            let pings = Arc::new(AtomicU64::new(0));
+            let _reader = spawn(count_pings(peer_read, pings.clone()));
+            let start = Instant::now();
+            let err = mux
+                .wait_until_dead()
+                .timeout(Duration::from_secs(3))
+                .await
+                .expect("a silent peer was never taken for dead")
+                .unwrap_err();
+            assert!(err.to_string().contains("ping-pong timed out"));
+            // three pings, 150 ms each, unanswered (plus the opening ping
+            // when it went out before these settings did)
+            assert!(start.elapsed() >= Duration::from_millis(450), "died too soon");
+            let pings = pings.load(Ordering::Relaxed);
+            assert!((3..=4).contains(&pings), "{pings} pings");
+        })
+    }
+
+    #[test]
+    fn idle_pings_come_back_from_a_live_peer() {
+        block_on(async move {
+            let (mut a, b) = setup_picomux_pair().await;
+            a.set_liveness_misses(3);
+            a.set_liveness(LivenessConfig {
+                ping_interval: Duration::from_millis(50),
+                timeout: Duration::from_millis(200),
+            });
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            assert!(a.is_alive() && b.is_alive());
+            assert!(a.ping_stats().is_some_and(|s| s.seq >= 3), "idle pings not sent");
+        })
+    }
+
+    #[test]
+    fn a_probe_leaves_a_live_peer_alone() {
+        block_on(async move {
+            let (a, b) = setup_picomux_pair().await;
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            a.probe(Duration::from_millis(200));
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            assert!(a.is_alive() && b.is_alive());
+        })
+    }
+
+    #[test]
+    fn a_probe_kills_a_silent_peer_in_its_timeout() {
+        block_on(async move {
+            // pings far apart, and a long wait for the opening one
+            let (mut mux, peer_read, _peer_write) = raw_peer();
+            mux.set_liveness(LivenessConfig {
+                ping_interval: Duration::from_secs(1800),
+                timeout: Duration::from_secs(30),
+            });
+            let _reader = spawn(count_pings(peer_read, Arc::new(AtomicU64::new(0))));
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            let start = Instant::now();
+            mux.probe(Duration::from_millis(300));
+            mux.wait_until_dead()
+                .timeout(Duration::from_secs(3))
+                .await
+                .expect("the probe did not kill a silent mux")
+                .unwrap_err();
+            let took = start.elapsed();
+            assert!(took >= Duration::from_millis(250), "died before the probe's timeout: {took:?}");
+        })
+    }
+
+    #[test]
+    fn a_probe_during_a_ping_only_counts_what_comes_after_it() {
+        block_on(async move {
+            let (mut mux, peer_read, mut peer_write) = raw_peer();
+            mux.set_liveness(LivenessConfig {
+                ping_interval: Duration::from_secs(1800),
+                timeout: Duration::from_secs(30),
+            });
+            let _reader = spawn(count_pings(peer_read, Arc::new(AtomicU64::new(0))));
+            // the opening ping waits out its 30 s; the peer says something
+            // once, then goes silent
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            peer_write
+                .write_all(&Frame::new_empty(0, CMD_NOP).bytes())
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            mux.probe(Duration::from_millis(300));
+            // the frame from before the probe must not keep the mux alive
+            mux.wait_until_dead()
+                .timeout(Duration::from_secs(3))
+                .await
+                .expect("a frame from before the probe hid a dead peer")
+                .unwrap_err();
+        })
+    }
+
+    #[test]
+    fn pings_and_pongs_go_ahead_of_queued_data() {
+        block_on(async move {
+            // a tiny pipe, so frames wait in the queue
+            let (write, mut read) = tokio::io::duplex(16);
+            let outgoing = outgoing::Outgoing::new(write);
+            for _ in 0..20 {
+                outgoing.enqueue(Frame::new(7, CMD_PSH, &[0u8; 64]));
+            }
+            outgoing.enqueue_priority(Frame::new_empty(0, CMD_PONG));
+            let mut position = None;
+            for i in 0..21 {
+                let frame = Frame::read(&mut read).await.unwrap();
+                if frame.header.command == CMD_PONG {
+                    position = Some(i);
+                    break;
+                }
+            }
+            // at most the frame already being written goes first
+            assert!(position.is_some_and(|p| p <= 1), "pong went out at {position:?}");
         })
     }
 }

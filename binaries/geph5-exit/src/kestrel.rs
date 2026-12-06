@@ -23,7 +23,7 @@ use dashmap::DashMap;
 use ed25519_dalek::VerifyingKey;
 use geph5_misc_rpc::{
     exit::{ClientCryptHello, ClientHello},
-    kestrel::{DeviceCredential, now_secs},
+    kestrel::{DeviceCredential, Refusal, now_secs},
 };
 use moka::sync::Cache;
 use serde::{Deserialize, Serialize};
@@ -68,6 +68,9 @@ pub fn load_devices(path: &Path) -> anyhow::Result<DeviceFile> {
 /// An authorized device for one connection.
 pub struct Device {
     pub name: String,
+    /// The key it signed in with (hex), so revoking or replacing it can cut
+    /// the session.
+    pub pubkey: String,
 }
 
 /// The status-file key every session of a device carries, so the proxy can
@@ -314,7 +317,142 @@ pub fn authorize(hello: &ClientHello) -> anyhow::Result<Device> {
     shield::set_enabled(&entry.name, entry.shield.unwrap_or(true));
     Ok(Device {
         name: entry.name.clone(),
+        pubkey: entry.pubkey.to_ascii_lowercase(),
     })
+}
+
+/// Why the exit refuses a device it knows, to tell it in the signed answer:
+/// its key was revoked (`revoked`, from [`revoked_key_user`]), or its key is
+/// good but its clock is too far off. None for anyone else: strangers and
+/// scanners get no answer at all.
+pub fn refusal_for(hello: &ClientHello, revoked: bool) -> Option<Refusal> {
+    let cred: DeviceCredential = stdcode::deserialize(&hello.credentials).ok()?;
+    let now = now_secs();
+    if revoked {
+        return Some(Refusal::revoked(cred.timestamp, now));
+    }
+    if cred.timestamp.abs_diff(now) <= geph5_misc_rpc::kestrel::MAX_CLOCK_SKEW_SECS {
+        return None;
+    }
+    let path = CONFIG_FILE.wait().kestrel_devices.as_ref()?;
+    let devices = load_devices(path).ok()?;
+    let entry = devices
+        .devices
+        .iter()
+        .find(|d| d.name == cred.device && !d.revoked)?;
+    let pubkey = VerifyingKey::from_bytes(&hex::decode(&entry.pubkey).ok()?.try_into().ok()?).ok()?;
+    cred.verify_signature(&pubkey, &hello.crypt_hello).ok()?;
+    Some(Refusal::clock_skew(cred.timestamp, now))
+}
+
+// ---------------------------------------------------------------- revocation
+
+struct LiveSession {
+    name: String,
+    pubkey: String,
+    cut: Arc<tokio::sync::Notify>,
+}
+
+static LIVE_SESSIONS: LazyLock<Mutex<std::collections::HashMap<u64, LiveSession>>> =
+    LazyLock::new(Default::default);
+static NEXT_LIVE_SESSION: AtomicU64 = AtomicU64::new(0);
+
+/// A device's session, known to the exit until dropped, so revoking the
+/// device can end it.
+pub struct LiveGuard {
+    id: u64,
+    cut: Arc<tokio::sync::Notify>,
+}
+
+impl LiveGuard {
+    /// Returns once the device's key is revoked or replaced.
+    pub async fn cut(&self) {
+        self.cut.notified().await
+    }
+}
+
+impl Drop for LiveGuard {
+    fn drop(&mut self) {
+        LIVE_SESSIONS.lock().unwrap().remove(&self.id);
+    }
+}
+
+pub fn track_session(device: &Device) -> LiveGuard {
+    let id = NEXT_LIVE_SESSION.fetch_add(1, Ordering::Relaxed);
+    let cut = Arc::new(tokio::sync::Notify::new());
+    LIVE_SESSIONS.lock().unwrap().insert(
+        id,
+        LiveSession {
+            name: device.name.clone(),
+            pubkey: device.pubkey.to_ascii_lowercase(),
+            cut: cut.clone(),
+        },
+    );
+    LiveGuard { id, cut }
+}
+
+/// Whether `device` (as authorized) is still let in by the device file. A
+/// session checks once it is tracked, so a change between its handshake and
+/// its tracking can't slip past the watcher.
+pub fn still_allowed(device: &Device) -> bool {
+    let Some(path) = CONFIG_FILE.wait().kestrel_devices.as_ref() else {
+        return false;
+    };
+    load_devices(path).is_ok_and(|file| {
+        file.devices.iter().any(|d| {
+            !d.revoked && d.name == device.name && d.pubkey.eq_ignore_ascii_case(&device.pubkey)
+        })
+    })
+}
+
+/// A known device was refused for its clock: no strike against its
+/// address (it is the owner's), only the count.
+pub fn refused_known_device() {
+    count_rejection();
+}
+
+/// Ends the open sessions of every device `file` no longer lets in (revoked,
+/// removed, or given a new key). Returns how many it ended.
+pub fn cut_disallowed(file: &DeviceFile) -> usize {
+    let allowed = |s: &LiveSession| {
+        file.devices
+            .iter()
+            .any(|d| !d.revoked && d.name == s.name && d.pubkey.eq_ignore_ascii_case(&s.pubkey))
+    };
+    let mut cut = 0;
+    for s in LIVE_SESSIONS.lock().unwrap().values() {
+        if !allowed(s) {
+            tracing::warn!(device = display(&s.name), "ending a session: the device is no longer allowed");
+            // notify_one keeps the wake-up if the session isn't waiting yet
+            s.cut.notify_one();
+            cut += 1;
+        }
+    }
+    cut
+}
+
+/// Watches the device file and ends revoked devices' sessions within a few
+/// seconds of a change.
+pub async fn revocation_loop(path: std::path::PathBuf) -> anyhow::Result<()> {
+    let stamp = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.modified().ok(), m.len()));
+    let mut seen = stamp(&path);
+    loop {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let now = stamp(&path);
+        if now == seen {
+            continue;
+        }
+        seen = now;
+        match load_devices(&path) {
+            Ok(file) => {
+                let n = cut_disallowed(&file);
+                if n > 0 {
+                    tracing::info!(sessions = n, "ended the sessions of devices no longer allowed");
+                }
+            }
+            Err(err) => tracing::warn!(err = display(&err), "could not read the device file"),
+        }
+    }
 }
 
 /// After a refused handshake: if it was signed by a key the owner revoked
@@ -709,6 +847,7 @@ mod tests {
     fn a_report_speaks_for_the_session_asking() {
         let device = Device {
             name: "t-link".into(),
+            pubkey: String::new(),
         };
         // the device's latest connection was quantum-safe and stealthy...
         note_connection(&device, None, true, true);
@@ -753,5 +892,58 @@ mod tests {
             refused_handshake(None, Some(stranger));
         }
         assert!(is_banned(stranger), "a stranger was not blocked");
+    }
+
+    fn device(name: &str, pubkey: &str) -> Device {
+        Device {
+            name: name.into(),
+            pubkey: pubkey.into(),
+        }
+    }
+
+    fn entry(name: &str, pubkey: &str, revoked: bool) -> DeviceEntry {
+        DeviceEntry {
+            name: name.into(),
+            pubkey: pubkey.into(),
+            added: String::new(),
+            revoked,
+            shield: None,
+        }
+    }
+
+    #[test]
+    fn revoking_a_device_ends_its_open_sessions_only() {
+        geph5_rt::block_on(async {
+            let kept = track_session(&device("t-rev-phone", "aa"));
+            let revoked = track_session(&device("t-rev-laptop", "bb"));
+            let rotated = track_session(&device("t-rev-tablet", "cc"));
+            let file = DeviceFile {
+                devices: vec![
+                    entry("t-rev-phone", "AA", false),
+                    entry("t-rev-laptop", "bb", true),
+                    // the tablet's key was replaced: its old key's session goes
+                    entry("t-rev-tablet", "dd", false),
+                ],
+            };
+            // other tests' sessions may be live too: count only ours
+            cut_disallowed(&file);
+            async fn ended(g: &LiveGuard) -> bool {
+                tokio::time::timeout(Duration::from_millis(100), g.cut())
+                    .await
+                    .is_ok()
+            }
+            assert!(ended(&revoked).await, "the revoked device's session stayed open");
+            assert!(ended(&rotated).await, "the replaced key's session stayed open");
+            assert!(!ended(&kept).await, "an allowed device's session was ended");
+            drop((kept, revoked, rotated));
+        })
+    }
+
+    #[test]
+    fn a_dropped_session_is_forgotten() {
+        let g = track_session(&device("t-rev-gone", "ee"));
+        let id = g.id;
+        drop(g);
+        assert!(!LIVE_SESSIONS.lock().unwrap().contains_key(&id));
     }
 }

@@ -63,9 +63,9 @@ pub fn fake_dns_allocate(ctx: &AnyCtx<Config>, dns_name: &str) -> Ipv4Addr {
                 ip_addr = random_pool_addr();
             }
             backward.insert(ip_addr, dns_name.to_string());
-            tracing::debug!(
-                from = debug(dns_name),
-                to = debug(ip_addr),
+            tracing::trace!(
+                from = dns_name,
+                to = %ip_addr,
                 "created fake dns mapping",
             );
             ip_addr

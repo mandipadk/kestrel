@@ -1,12 +1,12 @@
 use anyctx::AnyCtx;
 use async_channel::{Receiver, Sender};
-use chrono::Utc;
 use std::io::{self, Write};
+use time::OffsetDateTime;
 #[cfg(target_os = "ios")]
 use tracing_oslog::OsLogger;
 use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberInitExt};
 
-use crate::{client::Config, database::DATABASE};
+use crate::{client::Config, database::LOG_DATABASE};
 
 struct DbLogWriter {
     tx: Sender<Vec<u8>>,
@@ -33,20 +33,26 @@ async fn ensure_logs_table(ctx: &AnyCtx<Config>) -> Result<(), sqlx::Error> {
             json TEXT NOT NULL
         );",
     )
-    .execute(ctx.get(DATABASE))
+    .execute(ctx.get(LOG_DATABASE))
     .await?;
 
     // Ensure an index on timestamp for faster range deletes/queries
     sqlx::query("CREATE INDEX IF NOT EXISTS logs_ts_idx ON logs(ts);")
-        .execute(ctx.get(DATABASE))
+        .execute(ctx.get(LOG_DATABASE))
         .await?;
 
-    // Delete logs older than 24 hours (run once per startup)
-    let cutoff = Utc::now().timestamp() - 24 * 60 * 60; // seconds
+    // Delete logs older than 24 hours and keep at most 20,000 recent rows
+    // (run once per startup so `logs` cannot grow unbounded).
+    let cutoff = OffsetDateTime::now_utc().unix_timestamp() - 24 * 60 * 60; // seconds
     sqlx::query("DELETE FROM logs WHERE ts < ?")
         .bind(cutoff)
-        .execute(ctx.get(DATABASE))
+        .execute(ctx.get(LOG_DATABASE))
         .await?;
+    sqlx::query(
+        "DELETE FROM logs WHERE id <= (SELECT id FROM logs ORDER BY id DESC LIMIT 1 OFFSET 20000)",
+    )
+    .execute(ctx.get(LOG_DATABASE))
+    .await?;
 
     Ok(())
 }
@@ -72,9 +78,9 @@ fn spawn_log_consumer(ctx: AnyCtx<Config>, rx: Receiver<Vec<u8>>) {
                     let line = &chunk[start..i];
                     if !line.is_empty() {
                         let _ = sqlx::query("INSERT INTO logs (ts, json) VALUES (?, ?)")
-                            .bind(Utc::now().timestamp())
+                            .bind(OffsetDateTime::now_utc().unix_timestamp())
                             .bind(String::from_utf8_lossy(line).to_string())
-                            .execute(ctx.get(DATABASE))
+                            .execute(ctx.get(LOG_DATABASE))
                             .await;
                     }
                     start = i + 1;
@@ -136,7 +142,7 @@ pub fn init_logging(ctx: &AnyCtx<Config>) -> anyhow::Result<()> {
 /// Get the current JSON logs as a String by reading from DB
 pub async fn get_json_logs(ctx: &AnyCtx<Config>) -> String {
     match sqlx::query_scalar::<_, String>("SELECT json FROM logs ORDER BY id ASC")
-        .fetch_all(ctx.get(DATABASE))
+        .fetch_all(ctx.get(LOG_DATABASE))
         .await
     {
         Ok(lines) => lines.join("\n"),

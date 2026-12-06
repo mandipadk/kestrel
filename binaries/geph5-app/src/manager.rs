@@ -454,7 +454,7 @@ impl GephCtlProtocol for ManagerImpl {
         };
         let (state, exit) = match conn {
             ConnInfo::Disconnected => (ConnState::Disconnected, None),
-            ConnInfo::Connecting => (ConnState::Connecting, None),
+            ConnInfo::Connecting { .. } => (ConnState::Connecting, None),
             ConnInfo::Connected { sessions } => {
                 let exit = sessions
                     .first()

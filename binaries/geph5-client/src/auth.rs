@@ -5,10 +5,10 @@ use std::{
 
 use anyctx::AnyCtx;
 use anyhow::Context as _;
-use blind_rsa_signatures as brs;
 use futures_intrusive::sync::ManualResetEvent;
 use geph5_broker_protocol::{AccountLevel, AuthError};
 use geph5_rt::TimeoutExt;
+use mizaru2::RsaPublicKey;
 use mizaru2::{ClientToken, UnblindedSignature};
 use rand::Rng;
 use stdcode::StdcodeSerializeExt;
@@ -102,7 +102,7 @@ pub async fn auth_loop(ctx: &AnyCtx<Config>) -> anyhow::Result<()> {
     let auth_token = get_auth_token(ctx).await?;
     loop {
         if let Err(err) = refresh_conn_token(ctx, &auth_token).await {
-            tracing::warn!(err = debug(err), "failed to refresh conn token");
+            tracing::warn!(err = %format_args!("{err:#}"), "failed to refresh conn token");
             tokio::time::sleep(Duration::from_secs(10)).await;
         } else {
             let sleep_secs = rand::rng().random_range(400..800);
@@ -135,20 +135,32 @@ pub(crate) async fn refresh_conn_token(
             .store(is_plus, std::sync::atomic::Ordering::SeqCst);
         tracing::debug!(plus_expiry, "got latest plus expiry");
 
-        let currently_plus =
-            if let Ok(inner) = get_conn_token_inner(ctx, mizaru2::current_epoch(), false).await {
-                inner.0 == AccountLevel::Plus
-            } else {
-                false
-            };
+        let cached_level = get_conn_token_inner(ctx, mizaru2::current_epoch(), false)
+            .await
+            .ok()
+            .map(|inner| inner.0);
 
-        if (plus_expiry > 0 && !currently_plus) || (currently_plus && plus_expiry == 0) {
+        let level_changed = match cached_level {
+            Some(AccountLevel::Free) => is_plus,
+            Some(AccountLevel::Plus) => !is_plus,
+            None => false,
+        };
+
+        if level_changed {
             tracing::info!("we gained or lost a plus! gonna clean up the conn token cache here");
             db_remove(ctx, &format!("conn_token_{}", epoch)).await?;
             db_remove(ctx, &format!("conn_token_{}", epoch + 1)).await?;
         }
 
+        let was_checked = ACCOUNT_STATUS_CHECKED.is_set();
         ACCOUNT_STATUS_CHECKED.set();
+        if !was_checked {
+            tracing::info!(
+                plus = is_plus,
+                epoch,
+                "account status ready"
+            );
+        }
 
         for epoch in [epoch, epoch + 1] {
             if db_read(ctx, &format!("conn_token_{epoch}"))
@@ -164,9 +176,8 @@ pub(crate) async fn refresh_conn_token(
                         .context("cannot get subkey")?;
                     tracing::debug!(epoch, subkey_len = subkey.len(), "got subkey");
 
-                    let subkey: brs::PublicKey =
-                        brs::PublicKey::from_der(&subkey).context("cannot decode subkey")?;
-                    let (blind_token, secret) = token.blind(&subkey);
+                    let subkey = RsaPublicKey::from_der(&subkey).context("cannot decode subkey")?;
+                    let (blind_token, secret) = token.blind(&subkey)?;
                     let conn_token = broker_client
                         .get_connect_token(auth_token.to_string(), level, epoch, blind_token)
                         .await

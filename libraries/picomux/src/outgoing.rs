@@ -61,11 +61,19 @@ impl Outgoing {
         self.inner.queue.push(outgoing);
         self.inner.grow_signal.notify_one();
     }
+
+    /// Like `enqueue`, but the frame goes out before any queued data (pings
+    /// and pongs, so a busy stream can't delay them).
+    pub fn enqueue_priority(&self, outgoing: Frame) {
+        self.inner.priority.push(outgoing);
+        self.inner.grow_signal.notify_one();
+    }
 }
 
 #[derive(Default)]
 struct Inner {
     queue: SegQueue<Frame>,
+    priority: SegQueue<Frame>,
     grow_signal: async_event::Event,
     shrink_signal: async_event::Event,
 }
@@ -76,7 +84,10 @@ async fn outgoing_loop(
 ) -> anyhow::Result<()> {
     scopeguard::defer!(inner.shrink_signal.notify_all());
     loop {
-        let next = inner.grow_signal.wait_until(|| inner.queue.pop()).await;
+        let next = inner
+            .grow_signal
+            .wait_until(|| inner.priority.pop().or_else(|| inner.queue.pop()))
+            .await;
         inner.shrink_signal.notify_all();
         write.write_all(&next.bytes()).await?;
     }

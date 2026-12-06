@@ -97,7 +97,7 @@ mod tests {
     use super::*;
 
     fn config() -> ConfigFile {
-        serde_yaml::from_str(
+        serde_saphyr::from_str(
             "listen: 127.0.0.1:8080\ntcp_listen: 127.0.0.1:8081\nmaster_secret: master\nmizaru_keys: keys\npostgres_url: unused\nbridge_token: new\nexit_token: exit\nopenai_key: unused\n",
         ).unwrap()
     }

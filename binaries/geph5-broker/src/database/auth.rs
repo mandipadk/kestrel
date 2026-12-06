@@ -12,7 +12,7 @@ use geph5_broker_protocol::{
 use moka::future::Cache;
 use rand::Rng as _;
 use sha2::{Digest, Sha256};
-use sqlx::{Executor, PgConnection, Postgres, types::chrono::Utc};
+use sqlx::{Executor, PgConnection, Postgres};
 use std::{
     collections::BTreeMap,
     future::Future,
@@ -421,20 +421,23 @@ LEFT JOIN stripe_recurring r ON s.id = r.user_id",
     Ok(all_subscriptions.get(&user_id).cloned())
 }
 
-static LOGINS: LazyLock<
-    tokio::sync::mpsc::UnboundedSender<(i32, sqlx::types::chrono::NaiveDateTime)>,
-> = LazyLock::new(|| {
-    let (send, recv) = tokio::sync::mpsc::unbounded_channel();
-    geph5_rt::spawn(flush_logins(recv)).detach();
-    send
-});
+static LOGINS: LazyLock<tokio::sync::mpsc::UnboundedSender<(i32, time::PrimitiveDateTime)>> =
+    LazyLock::new(|| {
+        let (send, recv) = tokio::sync::mpsc::unbounded_channel();
+        geph5_rt::spawn(flush_logins(recv)).detach();
+        send
+    });
 
 fn record_auth(user_id: i32) {
-    let _ = LOGINS.send((user_id, Utc::now().naive_utc()));
+    let now = time::OffsetDateTime::now_utc();
+    let _ = LOGINS.send((
+        user_id,
+        time::PrimitiveDateTime::new(now.date(), now.time()),
+    ));
 }
 
 async fn flush_logins(
-    mut recv: tokio::sync::mpsc::UnboundedReceiver<(i32, sqlx::types::chrono::NaiveDateTime)>,
+    mut recv: tokio::sync::mpsc::UnboundedReceiver<(i32, time::PrimitiveDateTime)>,
 ) {
     loop {
         tokio::time::sleep(Duration::from_secs(60)).await;

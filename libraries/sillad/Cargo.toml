@@ -14,7 +14,7 @@ futures-util = "0.3.34"
 libc = "0.2.189"
 pin-project = "1.1.13"
 rand = "0.9.5"
-socket2 = "0.5.10"
+socket2 = { version = "0.5.10", features = ["all"] }
 tokio = { version = "1.53", features = ["net", "time", "io-util"] }
 tracing = "0.1.44"
 
@@ -30,3 +30,6 @@ windows-sys = { version = "0.59", features = [
     "Win32_Security",
     "Win32_Security_Authorization",
 ] }
+
+[dev-dependencies]
+tokio = { version = "1.53", features = ["rt", "net", "time"] }

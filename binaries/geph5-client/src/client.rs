@@ -13,7 +13,7 @@ use std::sync::Arc;
 #[cfg(unix)]
 use std::{
     io::{Read, Write},
-    os::fd::{AsRawFd, FromRawFd},
+    os::fd::{AsRawFd, OwnedFd},
 };
 #[cfg(unix)]
 use tokio::io::{Interest, unix::AsyncFd};
@@ -54,12 +54,12 @@ impl Client {
     /// Starts the client logic in the loop with an optional platform-VPN file
     /// descriptor wired into the VPN channels. The fd is consumed by this call.
     #[cfg(unix)]
-    pub fn start_with_vpn_fd(cfg: Config, vpn_fd: Option<i32>) -> Self {
+    pub fn start_with_vpn_fd(cfg: Config, vpn_fd: Option<OwnedFd>) -> Self {
         Self::start_in_context(AnyCtx::new(cfg), vpn_fd)
     }
 
     #[cfg(unix)]
-    fn start_in_context(ctx: AnyCtx<Config>, vpn_fd: Option<i32>) -> Self {
+    fn start_in_context(ctx: AnyCtx<Config>, vpn_fd: Option<OwnedFd>) -> Self {
         // Initialize logging once we have context so JSON logs go to SQLite
         let _ = logging::init_logging(&ctx);
         let ((fd_limit, _), _) = binary_search::binary_search((1, ()), (65536, ()), |lim| {
@@ -288,8 +288,8 @@ pub type CtxField<T> = fn(&AnyCtx<Config>) -> T;
 /// client logic) can surface the failure rather than losing it in a detached
 /// task.
 #[cfg(unix)]
-async fn run_vpn_fd_handler(ctx: AnyCtx<Config>, fd: i32) -> anyhow::Result<()> {
-    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+async fn run_vpn_fd_handler(ctx: AnyCtx<Config>, fd: OwnedFd) -> anyhow::Result<()> {
+    let file = std::fs::File::from(fd);
     let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
     if flags < 0 {
         return Err(std::io::Error::last_os_error()).context("could not get VPN fd flags");
@@ -297,7 +297,10 @@ async fn run_vpn_fd_handler(ctx: AnyCtx<Config>, fd: i32) -> anyhow::Result<()> 
     if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
         return Err(std::io::Error::last_os_error()).context("could not make VPN fd nonblocking");
     }
-    let async_fd = AsyncFd::new(file).context("could not register VPN fd with Tokio")?;
+    // SAFETY: ownership of the VPN descriptor transfers to this File. It stays
+    // open and is never replaced while registered with Tokio.
+    let async_fd =
+        unsafe { AsyncFd::register(file) }.context("could not register VPN fd with Tokio")?;
 
     let read_task = async {
         let mut buf = vec![0u8; 65535]; // Buffer for reading packets

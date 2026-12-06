@@ -3,16 +3,31 @@ use std::marker::PhantomData;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_with::serde_as;
 use stdcode::StdcodeSerializeExt;
 use thiserror::Error;
 
-#[serde_as]
+/// The protocol encodes signatures as a tuple of 64 bytes in both JSON and stdcode.
+pub mod signature_bytes {
+    use ed25519_dalek::Signature;
+    use serde::{Deserializer, Serializer};
+    use serde_big_array::BigArray;
+
+    pub fn serialize<S: Serializer>(sig: &Signature, serializer: S) -> Result<S::Ok, S::Error> {
+        BigArray::serialize(&sig.to_bytes(), serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Signature, D::Error> {
+        let bytes: [u8; 64] = BigArray::deserialize(deserializer)?;
+        Ok(Signature::from_bytes(&bytes))
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 /// A signed value that internally uses stdcode, which only works with plain-old-data types that will never be extended.
 pub struct StdcodeSigned<T> {
     pub inner: T,
 
+    #[serde(with = "signature_bytes")]
     pub signature: Signature,
     pub pubkey: VerifyingKey,
 }
@@ -51,12 +66,12 @@ impl<T: Serialize> StdcodeSigned<T> {
     }
 }
 
-#[serde_as]
 #[derive(Serialize, Deserialize, Clone, Debug)]
 /// A signed value that internally uses a fixed JSON string, allowing it to work with types that can grow over time.
 pub struct JsonSigned<T> {
     inner_literal: String,
 
+    #[serde(with = "signature_bytes")]
     signature: Signature,
     pubkey: VerifyingKey,
 
@@ -117,4 +132,29 @@ pub enum VerifyError {
 
     #[error("Could not deserialize interior value")]
     CannotDeserialize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signature_preserves_legacy_json_and_binary_encodings() {
+        #[derive(Serialize, Deserialize)]
+        struct WireSignature(#[serde(with = "signature_bytes")] Signature);
+
+        let bytes = [7; 64];
+        let signature = WireSignature(Signature::from_bytes(&bytes));
+        assert_eq!(stdcode::serialize(&signature).unwrap(), bytes);
+        assert_eq!(
+            stdcode::deserialize::<WireSignature>(&bytes).unwrap().0,
+            signature.0
+        );
+        let json = serde_json::to_string(&bytes.as_slice()).unwrap();
+        assert_eq!(serde_json::to_string(&signature).unwrap(), json);
+        assert_eq!(
+            serde_json::from_str::<WireSignature>(&json).unwrap().0,
+            signature.0
+        );
+    }
 }

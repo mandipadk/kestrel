@@ -30,7 +30,6 @@ use crate::{
     proxy::proxy_stream,
     ratelimit::get_ratelimiter,
     session::SessionKey,
-    tasklimit::new_task_until_death,
 };
 
 pub async fn listen_main() -> anyhow::Result<()> {
@@ -52,6 +51,7 @@ pub async fn listen_main() -> anyhow::Result<()> {
         return (
             private_c2e_loop(),
             crate::kestrel::status_loop(),
+            crate::kestrel::revocation_loop(devices.clone()),
             crate::kestrel::shield::shield_loop(state_dir, devices),
         )
             .race()
@@ -125,17 +125,6 @@ async fn b2e_loop() -> anyhow::Result<()> {
     let b2e_table: Cache<ObfsProtocol, Arc<b2e_process::B2eListener>> = Cache::builder()
         .time_to_idle(Duration::from_secs(1200))
         .build();
-    let b2e_table_report = b2e_table.clone();
-    geph5_rt::spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_secs(60)).await;
-            tracing::info!(
-                b2e_table_entries = b2e_table_report.entry_count(),
-                "b2e table snapshot"
-            );
-        }
-    })
-    .detach();
     loop {
         let b2e_raw = match listener.accept().await {
             Ok(conn) => conn,
@@ -244,10 +233,36 @@ async fn handle_client(mut client: impl Pipe) -> anyhow::Result<()> {
                     err = display(&err),
                     "rejected a connection without a valid device key"
                 );
-                crate::kestrel::refused_handshake(
-                    crate::kestrel::revoked_key_user(&client_hello),
-                    remote_ip,
-                );
+                let revoked = crate::kestrel::revoked_key_user(&client_hello);
+                // A device the owner knows learns why, in an answer signed
+                // like any exit hello (so it can't be forged) and bound to
+                // its own fresh hello (so it can't be replayed). Strangers
+                // still get nothing.
+                if let Some(refusal) =
+                    crate::kestrel::refusal_for(&client_hello, revoked.is_some())
+                {
+                    tracing::info!(
+                        reason = refusal.reason.as_str(),
+                        "telling a known device why it was refused"
+                    );
+                    let inner = ExitHelloInner::Reject(refusal.to_reject());
+                    let refused = ExitHello {
+                        signature: SIGNING_SECRET.sign(&(&client_hello, &inner).stdcode()),
+                        inner,
+                    };
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        write_prepend_length(&refused.stdcode(), &mut client),
+                    )
+                    .await;
+                    if revoked.is_none() {
+                        // a good key with its clock off: the owner's device,
+                        // so no strike against its address
+                        crate::kestrel::refused_known_device();
+                        return Err(err);
+                    }
+                }
+                crate::kestrel::refused_handshake(revoked, remote_ip);
                 return Err(err);
             }
         }
@@ -264,7 +279,7 @@ async fn handle_client(mut client: impl Pipe) -> anyhow::Result<()> {
             ExitHelloInner::SharedSecretResponse(mac)
         }
         ClientCryptHello::X25519(their_epk) => {
-            let my_esk = EphemeralSecret::random_from_rng(rand_core::OsRng);
+            let my_esk = EphemeralSecret::random();
             let my_epk = PublicKey::from(&my_esk);
             let shared_secret = my_esk.diffie_hellman(their_epk);
             let read_key = blake3::derive_key("c2e", shared_secret.as_bytes());
@@ -273,7 +288,7 @@ async fn handle_client(mut client: impl Pipe) -> anyhow::Result<()> {
             ExitHelloInner::X25519(my_epk)
         }
         ClientCryptHello::X25519MlKem768(their_epk, encapsulation_key) => {
-            let my_esk = EphemeralSecret::random_from_rng(rand_core::OsRng);
+            let my_esk = EphemeralSecret::random();
             let my_epk = PublicKey::from(&my_esk);
             let shared_secret = my_esk.diffie_hellman(their_epk);
             let (ciphertext, kem_secret) =
@@ -326,72 +341,110 @@ async fn handle_client(mut client: impl Pipe) -> anyhow::Result<()> {
     };
 
     let (client_read, client_write) = tokio::io::split(client);
-    let mux = PicoMux::new(client_read, client_write);
-    mux.set_debloat(true);
-
-    let mut sess_metadata = None;
-    let eyeball_addr = eyeball_addr_for_session(session_key);
-    let dialer = EyeballDialer::new(eyeball_addr);
-    loop {
-        let stream = mux.accept().await?;
-        let metadata = String::from_utf8_lossy(stream.metadata()).to_string();
-
-        // special metadata forms
-
-        // The first JSON stream sets session metadata. Later JSON streams can be rich tunnel
-        // commands and must be forwarded to proxy_stream.
-        if sess_metadata.is_none()
-            && let Ok(new_sess_metadata) = serde_json::from_str::<serde_json::Value>(&metadata)
-        {
-            sess_metadata = Some(Arc::new(match &device {
-                Some((device, link)) => {
-                    crate::kestrel::tag_metadata(Some(new_sess_metadata), device, *link)
-                }
-                None => new_sess_metadata,
-            }));
-            continue;
-        }
-
-        // the legacy one is "dummy" and does not enforce, due to client  bugs
-        if metadata == "!bw-accounting" {
-            geph5_rt::spawn(
-                bw_accounting_loop(ratelimit.bw_account(), stream)
-                    .inspect_err(|e| tracing::warn!(err = debug(e), "bw_accounting_loop died")),
-            )
-            .detach();
-            continue;
-        }
-        if metadata == "!bw-accounting-2" {
-            ratelimit.enable_bw();
-            geph5_rt::spawn(
-                bw_accounting_loop(ratelimit.bw_account(), stream)
-                    .inspect_err(|e| tracing::warn!(err = debug(e), "bw_accounting_loop died")),
-            )
-            .detach();
-            continue;
-        }
-
-        let sess_metadata = sess_metadata.clone().unwrap_or_else(|| {
-            Arc::new(match &device {
-                Some((device, link)) => crate::kestrel::tag_metadata(None, device, *link),
-                None => serde_json::Value::Null,
-            })
+    let mut mux = PicoMux::new(client_read, client_write);
+    if private {
+        // Kestrel: a device that vanished (sleep, lost network) is noticed
+        // in a few minutes: a ping after each idle minute, three misses
+        mux.set_liveness_misses(3);
+        mux.set_liveness(LivenessConfig {
+            ping_interval: Duration::from_secs(60),
+            timeout: Duration::from_secs(30),
         });
-        let dialer = dialer.clone();
-        geph5_rt::spawn(
-            (
+    } else {
+        mux.set_liveness(LivenessConfig {
+            ping_interval: Duration::from_secs(1800),
+            timeout: Duration::from_secs(300),
+        });
+    }
+    mux.set_debloat(true);
+    // Kestrel: revoking the device (or replacing its key) ends this session
+    let live = device
+        .as_ref()
+        .map(|(device, _)| crate::kestrel::track_session(device));
+    if let Some((device, _)) = &device
+        && !crate::kestrel::still_allowed(device)
+    {
+        anyhow::bail!("the device was revoked as it connected");
+    }
+    let revoked = async {
+        match &live {
+            Some(live) => live.cut().await,
+            None => std::future::pending().await,
+        }
+    };
+
+    let serve = async {
+        let mut sess_metadata = None;
+        let eyeball_addr = eyeball_addr_for_session(session_key);
+        let dialer = EyeballDialer::new(eyeball_addr);
+        loop {
+            let stream = mux.accept().await?;
+            let metadata = String::from_utf8_lossy(stream.metadata()).to_string();
+
+            // special metadata forms
+
+            // The first JSON stream sets session metadata. Later JSON streams can be rich tunnel
+            // commands and must be forwarded to proxy_stream.
+            if sess_metadata.is_none()
+                && let Ok(new_sess_metadata) = serde_json::from_str::<serde_json::Value>(&metadata)
+            {
+                sess_metadata = Some(Arc::new(match &device {
+                    Some((device, link)) => {
+                        crate::kestrel::tag_metadata(Some(new_sess_metadata), device, *link)
+                    }
+                    None => new_sess_metadata,
+                }));
+                continue;
+            }
+
+            // the legacy one is "dummy" and does not enforce, due to client  bugs
+            if metadata == "!bw-accounting" {
+                geph5_rt::spawn(
+                    bw_accounting_loop(ratelimit.bw_account(), stream)
+                        .inspect_err(|e| tracing::warn!(err = debug(e), "bw_accounting_loop died")),
+                )
+                .detach();
+                continue;
+            }
+            if metadata == "!bw-accounting-2" {
+                ratelimit.enable_bw();
+                geph5_rt::spawn(
+                    bw_accounting_loop(ratelimit.bw_account(), stream)
+                        .inspect_err(|e| tracing::warn!(err = debug(e), "bw_accounting_loop died")),
+                )
+                .detach();
+                continue;
+            }
+
+            let sess_metadata = sess_metadata.clone().unwrap_or_else(|| {
+                Arc::new(match &device {
+                    Some((device, link)) => crate::kestrel::tag_metadata(None, device, *link),
+                    None => serde_json::Value::Null,
+                })
+            });
+            let dialer = dialer.clone();
+            geph5_rt::spawn(
                 proxy_stream(
                     dialer,
                     sess_metadata.clone(),
                     ratelimit.clone(),
                     stream,
                     is_free,
-                ),
-                new_task_until_death(Duration::from_secs(1)),
-            )
-                .race()
+                )
                 .map_err(|e| tracing::trace!(err = debug(e), "stream died with")),
-        )
-        .detach();
-    }
+            )
+            .detach();
+        }
+        #[allow(unreachable_code)]
+        anyhow::Ok(())
+    };
+    let cut = async {
+        revoked.await;
+        mux.kill(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "the device is no longer allowed",
+        ));
+        anyhow::bail!("the device is no longer allowed")
+    };
+    (serve, cut).race().await
 }

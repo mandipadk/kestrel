@@ -4,7 +4,7 @@ use anyhow::Context;
 use geph5_broker_protocol::LegacyNewsItem;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sqlx::types::chrono::NaiveDate;
+use time::{Date, macros::format_description};
 use tokio::sync::Mutex;
 
 use crate::CONFIG_FILE;
@@ -151,11 +151,9 @@ async fn refresh_news_cache(
 }
 
 fn date_to_unix_timestamp(date_str: &str) -> i64 {
-    let date = NaiveDate::parse_from_str(date_str, "%Y-%m-%d").expect("Failed to parse date");
-    date.and_hms_opt(0, 0, 0)
-        .expect("Invalid time")
-        .and_utc()
-        .timestamp()
+    let date = Date::parse(date_str, format_description!("[year]-[month]-[day]"))
+        .expect("Failed to parse date");
+    date.midnight().assume_utc().unix_timestamp()
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

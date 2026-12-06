@@ -24,6 +24,7 @@ mod control_prot;
 mod database;
 mod device_metadata;
 mod dial_logging;
+mod early_death;
 mod http_proxy;
 mod kestrel_disguise;
 mod kestrel_exits;
@@ -49,6 +50,9 @@ mod vpn;
 
 static CLIENT: OnceCell<Client> = OnceCell::new();
 
+/// # Safety
+/// `cfg` must point to a NUL-terminated string. On Unix a nonnegative
+/// `vpn_fd` must transfer exclusive ownership of an open descriptor on success.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn start_client(cfg: *const c_char, vpn_fd: c_int) -> libc::c_int {
     // A panic here aborts the whole process (which may be a NetworkExtension),
@@ -65,7 +69,11 @@ pub unsafe extern "C" fn start_client(cfg: *const c_char, vpn_fd: c_int) -> libc
     };
 
     #[cfg(unix)]
-    let vpn_fd = if vpn_fd >= 0 { Some(vpn_fd) } else { None };
+    let vpn_fd = (vpn_fd >= 0).then(|| {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        // SAFETY: the C caller transfers this descriptor after config validation.
+        unsafe { OwnedFd::from_raw_fd(vpn_fd) }
+    });
     #[cfg(not(unix))]
     let vpn_fd: Option<i32> = {
         let _ = vpn_fd;
