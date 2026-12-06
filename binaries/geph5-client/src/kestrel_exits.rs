@@ -12,8 +12,9 @@
 //! Exits tell a device the owner's exit list in its report. The engine takes
 //! it at once (no reconnect, no saved settings): new exits are appended, so
 //! the indexes sessions carry stay valid, and an automatic device races them
-//! once to move to whichever is faster. A known exit (same key) that reports
-//! a new address is followed there.
+//! once to move to whichever is faster. A known exit (same key) reported at
+//! another address is dialled there too when its address doesn't answer,
+//! and stays there once it does.
 //!
 //! An automatic device races the exits again every ~10 minutes and after a
 //! network change, and moves only to an exit that is clearly faster, so it
@@ -145,12 +146,6 @@ fn merged(current: &[KestrelExit], told: &[KestrelExit]) -> Option<Vec<KestrelEx
         e.disguise_addrs.clear();
         match next.iter_mut().find(|c| c.pubkey.eq_ignore_ascii_case(&e.pubkey)) {
             Some(known) => {
-                // the same exit (same key) at a new address: follow it. The
-                // list came through our own tunnel from one of our exits,
-                // and the key still has to answer at the new address.
-                if known.endpoint != e.endpoint {
-                    known.endpoint = e.endpoint.clone();
-                }
                 if e.disguise.is_some() && known.disguise != e.disguise {
                     // a new secret path on the same edge keeps its addresses;
                     // a different edge's name needs its own
@@ -189,6 +184,17 @@ pub fn learn(ctx: &AnyCtx<Config>, told: &serde_json::Value) {
         return;
     };
     let current = exit_list(ctx);
+    // A known exit (same key) reported at another address: keep it as that
+    // exit's other address, dialled when the one we have doesn't answer
+    // (and kept once it does). The list came through our own tunnel from
+    // one of our exits, and the key still has to answer there.
+    for (pubkey, endpoint) in reported_moves(&current, &told) {
+        let mut alternates = ctx.get(ALTERNATE_ENDPOINT).write().unwrap();
+        if alternates.get(&pubkey) != Some(&endpoint) {
+            tracing::info!(endpoint = endpoint.as_str(), "an exit reported another address");
+            alternates.insert(pubkey, endpoint);
+        }
+    }
     let Some(next) = merged(&current, &told) else {
         return;
     };
@@ -197,19 +203,6 @@ pub fn learn(ctx: &AnyCtx<Config>, told: &serde_json::Value) {
         exits = debug(next.iter().map(|e| e.city.as_str()).collect::<Vec<_>>()),
         "learnt the owner's exits"
     );
-    // an exit that moved keeps its old address as a fallback (in memory),
-    // in case the report was wrong or stale
-    for (old, new) in current.iter().filter_map(|c| {
-        next.iter()
-            .find(|n| n.pubkey.eq_ignore_ascii_case(&c.pubkey) && n.endpoint != c.endpoint)
-            .map(|n| (c, n))
-    }) {
-        tracing::info!(exit = new.city.as_str(), "the exit moved: following it");
-        ctx.get(PREVIOUS_ENDPOINT)
-            .write()
-            .unwrap()
-            .insert(old.pubkey.to_ascii_lowercase(), old.endpoint.clone());
-    }
     *ctx.get(LEARNT).write().unwrap() = next.clone();
     // Always disguised, but on a direct link because no disguised address was
     // known: now that the exit in use has one, start the sessions over so
@@ -453,37 +446,75 @@ async fn dial_link(
     Ok((pubkey, descriptor, pipe, was_disguised))
 }
 
-/// The address an exit had before a report moved it (by key), tried when
-/// the new one doesn't answer.
-static PREVIOUS_ENDPOINT: CtxField<RwLock<std::collections::HashMap<String, String>>> =
+/// Another address an exit reported for itself (by key, lowercase).
+static ALTERNATE_ENDPOINT: CtxField<RwLock<std::collections::HashMap<String, String>>> =
     |_| RwLock::new(Default::default());
 
-/// Dials `exit`, falling back to its previous address if it moved and the
-/// new one fails.
-async fn dial_link_or_previous(
+/// How long the address we have gets before an exit's other address joins.
+const ALTERNATE_AFTER: Duration = Duration::from_millis(1500);
+
+/// The exits in `told` (well formed, known by key) reported at an address
+/// other than the one in `current`: (key in lowercase, that address).
+fn reported_moves(current: &[KestrelExit], told: &[KestrelExit]) -> Vec<(String, String)> {
+    told.iter()
+        .filter(|e| well_formed(e))
+        .filter(|e| {
+            current
+                .iter()
+                .any(|c| c.pubkey.eq_ignore_ascii_case(&e.pubkey) && c.endpoint != e.endpoint)
+        })
+        .map(|e| (e.pubkey.to_ascii_lowercase(), e.endpoint.clone()))
+        .collect()
+}
+
+/// Dials `exit` at its address; if the exit reported another one, that joins
+/// after a head start, and if it wins it becomes the exit's address (the
+/// old one is kept as the other).
+async fn dial_link_or_alternate(
     ctx: &AnyCtx<Config>,
     exit: &KestrelExit,
 ) -> anyhow::Result<(ed25519_dalek::VerifyingKey, ExitDescriptor, Box<dyn Pipe>, bool)> {
-    let previous = ctx
-        .get(PREVIOUS_ENDPOINT)
+    let key = exit.pubkey.to_ascii_lowercase();
+    let alternate = ctx
+        .get(ALTERNATE_ENDPOINT)
         .read()
         .unwrap()
-        .get(&exit.pubkey.to_ascii_lowercase())
-        .cloned();
-    match (dial_link(ctx, exit).await, previous) {
-        (Ok(v), _) => Ok(v),
-        (Err(err), Some(previous)) if previous != exit.endpoint => {
-            tracing::warn!(
-                exit = exit.city.as_str(),
-                err = %format_args!("{err:#}"),
-                "the exit's new address failed: trying its previous one"
-            );
-            let mut old = exit.clone();
-            old.endpoint = previous;
-            dial_link(ctx, &old).await
+        .get(&key)
+        .cloned()
+        .filter(|a| *a != exit.endpoint);
+    let Some(alternate) = alternate else {
+        return dial_link(ctx, exit).await;
+    };
+    let mut moved = exit.clone();
+    moved.endpoint = alternate.clone();
+    let here = async { dial_link(ctx, exit).await.map(|v| (v, false)) };
+    let there = async {
+        tokio::time::sleep(ALTERNATE_AFTER).await;
+        dial_link(ctx, &moved).await.map(|v| (v, true))
+    };
+    let (v, used_alternate) = futures_util::future::select_ok([
+        Box::pin(here) as std::pin::Pin<Box<dyn std::future::Future<Output = _> + Send>>,
+        Box::pin(there),
+    ])
+    .await?
+    .0;
+    if used_alternate {
+        tracing::warn!(
+            exit = exit.city.as_str(),
+            endpoint = alternate.as_str(),
+            "the exit answered at the address it reported: using that"
+        );
+        let mut list = exit_list(ctx);
+        for e in list.iter_mut().filter(|e| e.pubkey.eq_ignore_ascii_case(&key)) {
+            e.endpoint = alternate.clone();
         }
-        (Err(err), _) => Err(err),
+        *ctx.get(LEARNT).write().unwrap() = list;
+        ctx.get(ALTERNATE_ENDPOINT)
+            .write()
+            .unwrap()
+            .insert(key, exit.endpoint.clone());
     }
+    Ok(v)
 }
 
 /// One dial and handshake with one exit. `connecting`: for a session (not a
@@ -495,7 +526,7 @@ async fn attempt(
     connecting: bool,
 ) -> anyhow::Result<Connected> {
     async {
-        let (pubkey, descriptor, pipe, disguised) = dial_link_or_previous(ctx, &exit).await?;
+        let (pubkey, descriptor, pipe, disguised) = dial_link_or_alternate(ctx, &exit).await?;
         // a Kestrel device has no broker: its credential is its device key
         let authed = match client_auth(ctx, bytes::Bytes::new(), pipe, pubkey).await {
             Ok(authed) => authed,
@@ -522,7 +553,13 @@ async fn attempt(
 static LAST_REFUSAL: CtxField<std::sync::Mutex<Option<serde_json::Value>>> =
     |_| std::sync::Mutex::new(None);
 
-fn note_refusal(ctx: &AnyCtx<Config>, city: &str, refusal: &Refusal) {
+/// Forgets the last refusal (a handshake succeeded).
+pub(crate) fn clear_refusal(ctx: &AnyCtx<Config>) {
+    ctx.get(LAST_REFUSAL).lock().unwrap().take();
+}
+
+/// Keeps why an exit (`city`, or its address) refused this device.
+pub(crate) fn note_refusal(ctx: &AnyCtx<Config>, city: &str, refusal: &Refusal) {
     tracing::warn!(exit = city, reason = refusal.reason.as_str(), "{refusal}");
     *ctx.get(LAST_REFUSAL).lock().unwrap() = Some(serde_json::json!({
         "reason": refusal.reason,
@@ -677,20 +714,24 @@ mod tests {
     }
 
     #[test]
-    fn a_known_exit_at_a_new_address_is_followed() {
+    fn a_known_exit_at_another_address_is_noted_not_forced() {
         let frankfurt = exit("Frankfurt", 'a');
         let chicago = exit("Chicago", 'b');
         let mut moved = chicago.clone();
         moved.endpoint = "203.0.113.9:443".into();
-        let next = merged(&[frankfurt.clone(), chicago.clone()], &[moved.clone()]).unwrap();
-        // same place in the list, new address
-        assert_eq!(next, [frankfurt.clone(), moved.clone()]);
-        // told again: nothing to do
-        assert!(merged(&next, &[moved]).is_none());
-        // a malformed new address is ignored
+        let list = [frankfurt.clone(), chicago.clone()];
+        // the address is noted as the exit's other one...
+        assert_eq!(
+            reported_moves(&list, &[moved.clone(), frankfurt.clone()]),
+            [("b".repeat(64), "203.0.113.9:443".to_string())]
+        );
+        // ...and the list itself keeps the address that works until the
+        // other one is seen to answer
+        assert!(merged(&list, &[moved]).is_none());
+        // a malformed address is ignored
         let mut bad = chicago.clone();
         bad.endpoint = "nowhere".into();
-        assert!(merged(&[frankfurt, chicago], &[bad]).is_none());
+        assert!(reported_moves(&list, &[bad]).is_empty());
     }
 
     #[test]

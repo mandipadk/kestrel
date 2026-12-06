@@ -1769,6 +1769,7 @@ pub(crate) async fn client_auth(
                     // Kestrel: an exit that knows this device says why (the
                     // answer is signed and checked above, so it is the exit's)
                     if let Some(refusal) = geph5_misc_rpc::kestrel::Refusal::from_reject(&reason) {
+                        crate::kestrel_exits::note_refusal(ctx, &server, &refusal);
                         return Err(anyhow::Error::new(refusal));
                     }
                     anyhow::bail!("exit rejected our authentication attempt: {reason}")
@@ -1793,11 +1794,13 @@ pub(crate) async fn client_auth(
                         &kem_secret,
                     );
                     tracing::debug!(server, "quantum-safe session keys agreed");
+                    crate::kestrel_exits::clear_refusal(ctx);
                     Ok(EitherPipe::Right(ClientExitCryptPipe::new(
                         pipe, read_key, write_key,
                     )))
                 }
                 ExitHelloInner::X25519(their_epk) => {
+                    crate::kestrel_exits::clear_refusal(ctx);
                     let shared_secret = my_esk.diffie_hellman(&their_epk);
                     let read_key = blake3::derive_key("e2c", shared_secret.as_bytes());
                     let write_key = blake3::derive_key("c2e", shared_secret.as_bytes());

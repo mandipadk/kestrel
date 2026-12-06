@@ -1037,9 +1037,11 @@ mod tests {
                 .expect("a silent peer was never taken for dead")
                 .unwrap_err();
             assert!(err.to_string().contains("ping-pong timed out"));
-            // three pings, 150 ms each, unanswered
+            // three pings, 150 ms each, unanswered (plus the opening ping
+            // when it went out before these settings did)
             assert!(start.elapsed() >= Duration::from_millis(450), "died too soon");
-            assert_eq!(pings.load(Ordering::Relaxed), 3);
+            let pings = pings.load(Ordering::Relaxed);
+            assert!((3..=4).contains(&pings), "{pings} pings");
         })
     }
 

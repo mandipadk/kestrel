@@ -43,8 +43,8 @@ No Geph broker, no Geph account, no paid plan.
   every minute, and TCP keepalive is on at both ends. A new stream checks the exit is there
   unless it was heard from in the last second; a stream that times out fails alone unless that
   check fails too. An automatic device races its exits every ~10 minutes and after a network
-  change, and moves only to a clearly faster one. A known exit (same key) reported at a new
-  address is followed. Revoking a device (or replacing its key) ends its open sessions within
+  change, and moves only to a clearly faster one. A known exit (same key) reported at another
+  address is dialled there too when its address doesn't answer, and stays there once it does. Revoking a device (or replacing its key) ends its open sessions within
   seconds. A device the exit knows but refuses (revoked key, clock too far off) gets a signed
   answer saying why; the engine keeps it and `conn_info` shows it while connecting
   (`{"state": "Connecting", "reason": "This device's clock is 7 minutes off (fast)",
