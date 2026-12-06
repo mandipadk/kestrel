@@ -231,7 +231,7 @@ final class TunnelModel: ObservableObject {
         pausedUntil = (defaults.object(forKey: "autoPausedUntil") as? Double).map { Date(timeIntervalSince1970: $0) }
         drops = (defaults.data(forKey: "drops")).flatMap { try? JSONDecoder().decode([Drop].self, from: $0) } ?? []
         var readable = true
-        switch await Self.savedManager() {
+        switch await readSaved() {
         case .manager(let m):
             settingsUnreadable = false
             if removalPending {
@@ -279,7 +279,11 @@ final class TunnelModel: ObservableObject {
         if let raw = (m?.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["key"] as? String {
             device = DeviceKey.parse(raw)
             if exits.isEmpty, let x = device?.x { exits = x }
-            if device != nil { backUp(raw) }
+            if device != nil {
+                backUp(raw)
+                // set up on this install: a later removal is the owner's to undo
+                defaults.set(true, forKey: "configured")
+            }
         }
         let state = OnDemand.state(systemEnabled: m?.isOnDemandEnabled, pausedUntil: pausedUntil)
         if state.pausedUntil != pausedUntil { setPause(state.pausedUntil) }
@@ -305,20 +309,25 @@ final class TunnelModel: ObservableObject {
         // the key is still here: never show "not set up" meanwhile
         device = key
         let declined = defaults.bool(forKey: "rebuildDeclined")
-        guard KeyBackup.shouldRebuild(ownerAsked: ownerAsked, atLaunch: atLaunch, declinedBefore: declined) else {
+        // set up on this install before: the configuration was removed (in
+        // the system's settings, perhaps while the app wasn't running), and
+        // putting it back is the owner's call
+        let removedHere = defaults.bool(forKey: "configured")
+        guard KeyBackup.shouldRebuild(ownerAsked: ownerAsked, atLaunch: atLaunch && !removedHere,
+                                      declinedBefore: declined) else {
             offerRestore()
             return
         }
         NSLog("Kestrel: the VPN configuration is missing; rebuilding it from the Keychain copy of the setup code")
         // Connect automatically as it was
         onDemand = defaults.bool(forKey: "onDemandWanted")
+        lastSaveError = nil
         if await install(key, raw: raw) {
-            defaults.removeObject(forKey: "rebuildDeclined")
             logDrop("VPN configuration was missing; rebuilt from the Keychain copy")
         } else {
-            // declined, or the system didn't answer: don't ask again by
-            // itself; Restore asks once more
-            defaults.set(true, forKey: "rebuildDeclined")
+            // the system refused (most likely its prompt was declined): don't
+            // ask again by itself; Restore asks once more
+            if lastSaveError != nil { defaults.set(true, forKey: "rebuildDeclined") }
             offerRestore()
         }
     }
@@ -345,7 +354,7 @@ final class TunnelModel: ObservableObject {
                 attempt += 1
                 guard !Task.isCancelled, let self, self.settingsUnreadable || self.removalPending else { break }
                 let generationBefore = self.generation
-                let read = await Self.savedManager()
+                let read = await self.readSaved()
                 // cancelled or removed while it read: what it read is gone
                 guard !Task.isCancelled, self.generation == generationBefore, !self.forgetting else { break }
                 switch read {
@@ -435,7 +444,7 @@ final class TunnelModel: ObservableObject {
             guard let self, !Task.isCancelled, !self.installing, !self.forgetting, self.loaded else { return }
             let savesBefore = self.saves
             let generationBefore = self.generation
-            let read = await Self.savedManager()
+            let read = await self.readSaved()
             // a save or a removal during the read makes what it read out of date
             guard !Task.isCancelled, self.saves == savesBefore, self.generation == generationBefore,
                   !self.installing, !self.forgetting else { return }
@@ -487,11 +496,21 @@ final class TunnelModel: ObservableObject {
         if removalPending { removalPending = false }
     }
 
+    /// Reads this app's VPN configuration (a stand-in in the tests, which
+    /// must never touch the real one).
+    var readSaved: () async -> SavedConfiguration = { await TunnelModel.savedManager() }
+
     /// Removes a configuration a Remove left behind. True when it is gone,
     /// or there was nothing to finish (false: `m` is a live configuration
     /// to adopt, or the removal failed again).
     private func finishPendingRemoval(_ m: NETunnelProviderManager) async -> Bool {
         guard removalPending else { return false }
+        let key = (m.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["key"] as? String
+        guard KeyBackup.isLeftover(configurationKey: key, current: device) else {
+            // set up again since (the new key went into the old configuration): keep it
+            removalPending = false
+            return false
+        }
         m.connection.stopVPNTunnel()
         do {
             try await m.removeFromPreferences()
@@ -504,6 +523,10 @@ final class TunnelModel: ObservableObject {
             return false
         }
     }
+
+    /// The error of the last save the system refused (not one that never
+    /// reached it).
+    private var lastSaveError: NSError?
 
     /// Counts the app's own saves (each start and end), so a read that a
     /// save overlapped is not taken for the truth.
@@ -1001,6 +1024,14 @@ final class TunnelModel: ObservableObject {
             if self.onDemand, (m.onDemandRules ?? []).isEmpty { self.applyOnDemand(m) }
         }
         guard saved else { return false }
+        // a Remove the system couldn't finish is superseded by this setup
+        removalPending = false
+        defaults.set(true, forKey: "configured")
+        defaults.removeObject(forKey: "rebuildDeclined")
+        if !settingsUnreadable {
+            reloadTask?.cancel()
+            reloadTask = nil
+        }
         device = key
         error = nil
         errorAction = nil
@@ -1097,6 +1128,7 @@ final class TunnelModel: ObservableObject {
                 lastFailedSave = Date()
                 let plain = PlainError.from(error as NSError)
                 self.error = "Couldn't \(what): \(plain.sentence)"
+                lastSaveError = error as NSError
                 errorAction = nil
                 NSLog("Kestrel: couldn't \(what): \(plain.code)")
                 return false
@@ -1411,7 +1443,7 @@ final class TunnelModel: ObservableObject {
         var m = manager
         var removed = true
         if m == nil {
-            switch await Self.savedManager() {
+            switch await readSaved() {
             case .manager(let found): m = found
             case .none: break
             case .unreadable: removed = false
@@ -1438,6 +1470,7 @@ final class TunnelModel: ObservableObject {
         link = nil
         settingsUnreadable = false
         defaults.removeObject(forKey: "rebuildDeclined")
+        defaults.removeObject(forKey: "configured")
         // the configuration (holding the key) is still in the system: say
         // so, and remove it at the next read instead of taking the key back
         removalPending = !removed

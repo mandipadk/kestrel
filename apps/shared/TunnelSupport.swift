@@ -318,6 +318,14 @@ final class MemoryStore: SecretStore {
 }
 
 enum KeyBackup {
+    /// Whether a configuration found after a Remove the system couldn't
+    /// finish is the one to remove: unless it holds the key this device was
+    /// set up with again since.
+    static func isLeftover(configurationKey: String?, current: DeviceKey?) -> Bool {
+        guard let current, let configurationKey, let key = DeviceKey.parse(configurationKey) else { return true }
+        return key != current
+    }
+
     /// Whether to put back a missing configuration from the Keychain copy
     /// (which asks the system, and the system asks the owner). `ownerAsked`:
     /// Restore, Try Again or Connect. Otherwise only at launch, never for a

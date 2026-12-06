@@ -190,6 +190,7 @@ final class RecoveryTests: XCTestCase {
         let model = TunnelModel()
         let store = MemoryStore(try code())
         model.keyStore = store
+        model.readSaved = { .none }
         await model.forget()
         XCTAssertNil(store.value, "after Remove, nothing is left to rebuild the key from")
     }
@@ -309,13 +310,28 @@ final class RecoveryTests: XCTestCase {
 
     @MainActor
     func testRemoveWhileTheSettingsAreUnreadableLeavesTheAppSetUpAnew() async throws {
+        defer { UserDefaults.standard.removeObject(forKey: "removalPending") }
         let model = TunnelModel()
         model.keyStore = MemoryStore(try code())
+        // never the real VPN settings: the system can't read them right now
+        model.readSaved = { .unreadable("test") }
         model.settingsUnreadable = true
         await model.forget()
         XCTAssertFalse(model.settingsUnreadable, "the app must not keep waiting on settings it just removed")
         XCTAssertNil(model.device)
-        UserDefaults.standard.removeObject(forKey: "removalPending")
+        XCTAssertTrue(model.removalPending, "the configuration that couldn't be removed is removed at the next read")
+        XCTAssertNotNil(model.error)
+    }
+
+    func testAPendingRemovalNeverDeletesANewSetup() throws {
+        let old = try XCTUnwrap(DeviceKey.parse(try code()))
+        let fresh = DeviceKey(n: "mac", s: String(repeating: "c", count: 64), e: "192.0.2.1:443", k: exitKey)
+        // nothing set up since: whatever is left is removed
+        XCTAssertTrue(KeyBackup.isLeftover(configurationKey: try code(), current: nil))
+        // a configuration still holding the removed key while a new one is set up: remove it
+        XCTAssertTrue(KeyBackup.isLeftover(configurationKey: try code(), current: fresh))
+        // set up again since, and that setup saved into the configuration: keep it
+        XCTAssertFalse(KeyBackup.isLeftover(configurationKey: try code(), current: old))
     }
 
     @MainActor
