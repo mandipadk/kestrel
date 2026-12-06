@@ -3,11 +3,6 @@ import dnssd
 
 /// Thin Swift wrapper over the geph5-client C interface (Geph.h).
 enum Engine {
-    /// The most connections the engine keeps at once inside the iPhone's
-    /// packet tunnel. iOS ends a packet tunnel that grows past about 50 MB,
-    /// and each open connection holds buffers; past this many the oldest is
-    /// closed. The Mac has no such limit.
-    static let iPhoneTaskLimit = 192
 
     /// Adds what the engine needs to run inside an Apple sandbox: a writable
     /// place for its database. Without one it falls back to a directory the
@@ -18,9 +13,10 @@ enum Engine {
         }
         try FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
         cfg["cache"] = cacheDirectory.appendingPathComponent("engine.db").path
-        #if os(iOS)
-        if cfg["task_limit"] == nil || cfg["task_limit"] is NSNull { cfg["task_limit"] = iPhoneTaskLimit }
-        #endif
+        // No task_limit: the engine's pool closes the oldest flow first, and
+        // every DNS lookup is a flow of its own, so ordinary browsing would
+        // close long-lived connections (push, calls, SSH, downloads). The
+        // iPhone's memory cap belongs in the engine.
         // Look the disguised addresses up now, while the system's resolver
         // still answers: once the tunnel's settings apply, every lookup goes
         // into the tunnel, which can't answer until the link they are for is up.

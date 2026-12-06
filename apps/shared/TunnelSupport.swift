@@ -63,6 +63,8 @@ enum FixAction: Equatable {
     case scanNewCode
     /// macOS: allow the network extension in System Settings
     case allowExtension
+    /// put back VPN settings the owner removed in the system's settings
+    case restore
 
     var title: String {
         switch self {
@@ -74,6 +76,7 @@ enum FixAction: Equatable {
             return "Scan New Code"
             #endif
         case .allowExtension: return "Open System Settings"
+        case .restore: return "Restore"
         }
     }
 }
@@ -315,6 +318,16 @@ final class MemoryStore: SecretStore {
 }
 
 enum KeyBackup {
+    /// Whether to put back a missing configuration from the Keychain copy
+    /// (which asks the system, and the system asks the owner). `ownerAsked`:
+    /// Restore, Try Again or Connect. Otherwise only at launch, never for a
+    /// removal seen while the app runs (that was the owner's doing), and
+    /// not again after the system's prompt was declined.
+    static func shouldRebuild(ownerAsked: Bool, atLaunch: Bool, declinedBefore: Bool) -> Bool {
+        if ownerAsked { return true }
+        return atLaunch && !declinedBefore
+    }
+
     /// The key to rebuild the VPN configuration from: only when the system
     /// answered and has no Kestrel configuration with a key (an unreadable
     /// one is most likely still there; rebuilding would make a second one),

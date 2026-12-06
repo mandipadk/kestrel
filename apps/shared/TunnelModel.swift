@@ -233,11 +233,19 @@ final class TunnelModel: ObservableObject {
         var readable = true
         switch await Self.savedManager() {
         case .manager(let m):
-            manager = m
             settingsUnreadable = false
+            if removalPending {
+                // a Remove the system couldn't finish: finish it, never take
+                // the key back from it (a failure is tried again below)
+                _ = await finishPendingRemoval(m)
+                manager = nil
+            } else {
+                manager = m
+            }
         case .none:
             manager = nil
             settingsUnreadable = false
+            clearPendingRemoval()
         case .unreadable(let why):
             // Not "no key yet": the key is most likely still saved. Don't open
             // setup (a second setup would make a second VPN configuration);
@@ -258,7 +266,8 @@ final class TunnelModel: ObservableObject {
         // The configuration is gone (removed in the system's VPN settings,
         // a restored or reset device) but the Keychain has the code: put it
         // back without asking for the key again.
-        if readable { await rebuildIfMissing() }
+        if readable { await rebuildIfMissing(atLaunch: true) }
+        if removalPending { scheduleReload() }
         // a pause kept from before: arrange its end (now, if it is over)
         if let until = pausedUntil { setPause(until) }
         loaded = true
@@ -284,24 +293,41 @@ final class TunnelModel: ObservableObject {
         if keyStore.read() != raw { keyStore.write(raw) }
     }
 
-    private func rebuildIfMissing() async {
-        guard !forgetting else { return }
+    /// Puts back a missing configuration from the Keychain copy: at launch
+    /// (unless the system's prompt was declined before), or when the owner
+    /// asks (Restore, Try Again, Connect). A removal seen while the app runs
+    /// is the owner's choice and only offers Restore (`configurationRemoved`).
+    private func rebuildIfMissing(ownerAsked: Bool = false, atLaunch: Bool = false) async {
+        guard !forgetting, !removalPending else { return }
         let hasKey = (manager?.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["key"] != nil
         guard let (key, raw) = KeyBackup.codeToRebuild(configurationReadable: !settingsUnreadable, hasKey: hasKey,
                                                        backup: keyStore.read()) else { return }
-        NSLog("Kestrel: the VPN configuration is missing; rebuilding it from the Keychain copy of the setup code")
         // the key is still here: never show "not set up" meanwhile
         device = key
+        let declined = defaults.bool(forKey: "rebuildDeclined")
+        guard KeyBackup.shouldRebuild(ownerAsked: ownerAsked, atLaunch: atLaunch, declinedBefore: declined) else {
+            offerRestore()
+            return
+        }
+        NSLog("Kestrel: the VPN configuration is missing; rebuilding it from the Keychain copy of the setup code")
         // Connect automatically as it was
         onDemand = defaults.bool(forKey: "onDemandWanted")
         if await install(key, raw: raw) {
+            defaults.removeObject(forKey: "rebuildDeclined")
             logDrop("VPN configuration was missing; rebuilt from the Keychain copy")
         } else {
-            // declined, or the system didn't answer: the key stays, and Try
-            // Again asks once more
-            error = "Kestrel's VPN settings were removed. Allow them again to connect."
-            errorAction = .tryAgain
+            // declined, or the system didn't answer: don't ask again by
+            // itself; Restore asks once more
+            defaults.set(true, forKey: "rebuildDeclined")
+            offerRestore()
         }
+    }
+
+    /// The configuration is gone but the key is kept: say so, with Restore.
+    private func offerRestore() {
+        error = "Kestrel's VPN settings were removed."
+        errorAction = .restore
+        errorFromDrop = false
     }
 
     /// The configuration could not be read: true until a read works. While
@@ -317,31 +343,38 @@ final class TunnelModel: ObservableObject {
             while true {
                 try? await Task.sleep(nanoseconds: attempt < 24 ? 5_000_000_000 : 30_000_000_000)
                 attempt += 1
-                guard let self, self.settingsUnreadable else { break }
+                guard !Task.isCancelled, let self, self.settingsUnreadable || self.removalPending else { break }
                 let generationBefore = self.generation
                 let read = await Self.savedManager()
-                // removed while it read: what it read is gone
-                guard self.generation == generationBefore, !self.forgetting else { break }
+                // cancelled or removed while it read: what it read is gone
+                guard !Task.isCancelled, self.generation == generationBefore, !self.forgetting else { break }
                 switch read {
                 case .unreadable:
                     continue
                 case .none:
                     // read fine, and there is truly nothing: not set up (or
-                    // set up, and the configuration is gone: rebuild it)
+                    // set up, and the configuration is gone: rebuild it, as
+                    // at launch, which this read completes)
+                    self.clearPendingRemoval()
                     self.settingsUnreadable = false
                     self.error = nil
-                    await self.rebuildIfMissing()
+                    await self.rebuildIfMissing(atLaunch: true)
                 case .manager(let m):
+                    if self.removalPending {
+                        // a Remove the system couldn't finish: finish it
+                        if await self.finishPendingRemoval(m) { break }
+                        continue
+                    }
                     self.manager = m
                     self.settingsUnreadable = false
                     self.error = nil
                     self.adopt(m)
                     self.refreshStatus()
-                    await self.rebuildIfMissing()
+                    await self.rebuildIfMissing(atLaunch: true)
                 }
                 break
             }
-            self?.reloadTask = nil
+            if !Task.isCancelled { self?.reloadTask = nil }
         }
     }
 
@@ -410,19 +443,65 @@ final class TunnelModel: ObservableObject {
             case .unreadable:
                 return
             case .none:
-                guard self.device != nil else { return }
+                self.clearPendingRemoval()
+                guard self.device != nil, self.manager != nil else { return }
                 NSLog("Kestrel: the VPN configuration was removed")
                 self.manager = nil
                 self.adopt(nil)
-                // no copy to rebuild from: not set up any more
-                if self.keyStore.read() == nil { self.device = nil }
+                // removed while the app runs: the owner's choice. Keep the
+                // key and offer Restore; with no copy, it is not set up.
+                if self.keyStore.read() == nil {
+                    self.device = nil
+                } else {
+                    self.offerRestore()
+                }
                 self.refreshStatus()
             case .manager(let m):
+                if self.removalPending {
+                    _ = await self.finishPendingRemoval(m)
+                    return
+                }
                 self.manager = m
                 self.adopt(m)
+                if self.errorAction == .restore {
+                    self.error = nil
+                    self.errorAction = nil
+                }
                 self.refreshStatus()
             }
-            await self.rebuildIfMissing()
+        }
+    }
+
+    // MARK: - A Remove the system couldn't finish
+
+    /// Remove ran but the system couldn't read or delete the configuration:
+    /// the next read removes it instead of taking the key back from it.
+    private(set) var removalPending: Bool {
+        get { defaults.bool(forKey: "removalPending") }
+        set {
+            if newValue { defaults.set(true, forKey: "removalPending") } else { defaults.removeObject(forKey: "removalPending") }
+        }
+    }
+
+    private func clearPendingRemoval() {
+        if removalPending { removalPending = false }
+    }
+
+    /// Removes a configuration a Remove left behind. True when it is gone,
+    /// or there was nothing to finish (false: `m` is a live configuration
+    /// to adopt, or the removal failed again).
+    private func finishPendingRemoval(_ m: NETunnelProviderManager) async -> Bool {
+        guard removalPending else { return false }
+        m.connection.stopVPNTunnel()
+        do {
+            try await m.removeFromPreferences()
+            removalPending = false
+            if error?.hasPrefix("Kestrel couldn't remove") == true { error = nil }
+            NSLog("Kestrel: finished removing the VPN configuration")
+            return true
+        } catch {
+            NSLog("Kestrel: still couldn't remove the VPN configuration: \(error.localizedDescription)")
+            return false
         }
     }
 
@@ -603,8 +682,10 @@ final class TunnelModel: ObservableObject {
     /// The fix behind an error's button.
     func fix(_ action: FixAction) async {
         switch action {
+        case .restore:
+            await rebuildIfMissing(ownerAsked: true)
         case .tryAgain:
-            if manager == nil { await rebuildIfMissing() }
+            if manager == nil { await rebuildIfMissing(ownerAsked: true) }
             if tunnelActive { await restartTunnel() } else { await connect() }
         case .scanNewCode, .allowExtension:
             // the views open the scanner or System Settings
@@ -1032,7 +1113,7 @@ final class TunnelModel: ObservableObject {
 
     /// Connects, or turns Kestrel off (pausing Connect automatically).
     func toggle() async {
-        if manager == nil, device != nil { await rebuildIfMissing() }
+        if manager == nil, device != nil { await rebuildIfMissing(ownerAsked: true) }
         guard let m = manager else { return }
         let now = m.connection.status
         if now.isActive || now == .disconnecting {
@@ -1321,6 +1402,8 @@ final class TunnelModel: ObservableObject {
         configTask?.cancel()
         reloadTask?.cancel()
         reloadTask = nil
+        // the app no longer waits on the old settings: it is not set up
+        settingsUnreadable = false
         ownerStoppedAt = Date()
         // a save in flight finishes first, so the removal comes after it
         _ = await waitForInstall()
@@ -1353,9 +1436,14 @@ final class TunnelModel: ObservableObject {
         exits = []
         exitChoice = nil
         link = nil
-        // the key is still in the system's VPN settings: say so, so it can be removed there
-        error = removed ? nil : "Kestrel couldn't remove its VPN settings. Remove Kestrel in the system's VPN settings, or try again."
+        settingsUnreadable = false
+        defaults.removeObject(forKey: "rebuildDeclined")
+        // the configuration (holding the key) is still in the system: say
+        // so, and remove it at the next read instead of taking the key back
+        removalPending = !removed
+        error = removed ? nil : "Kestrel couldn't remove its VPN settings yet. It tries again by itself, or remove Kestrel in the system's VPN settings."
         errorAction = nil
+        if !removed { scheduleReload() }
         defaults.removeObject(forKey: "exits")
         defaults.removeObject(forKey: "exitChoice")
         defaults.removeObject(forKey: "link")

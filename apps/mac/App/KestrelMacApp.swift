@@ -117,9 +117,11 @@ struct MenuBarLabel: View {
                 if model.device == nil && !model.settingsUnreadable {
                     SetupView.open(openWindow)
                 } else {
-                    // keep the tunnel extension installed and current; a
-                    // new one replaces the running tunnel's, which drops it
-                    let wasUp = model.takeUpBeforeRelaunch() || model.tunnelActive
+                    // keep the tunnel extension installed and current; after
+                    // an update, the new extension replaces the running
+                    // tunnel's, which drops it. Only then is it brought back:
+                    // a tunnel turned off at any other launch stays off.
+                    let wasUp = model.takeUpBeforeRelaunch()
                     await TunnelExtension.shared.activate()
                     await model.reconnectAfterExtensionUpdate(wasUp: wasUp)
                 }

@@ -285,18 +285,54 @@ final class RecoveryTests: XCTestCase {
         XCTAssertEqual(found["Chicago"]?.first, "127.0.0.1:8443")
     }
 
-    func testTheIPhoneTunnelCapsItsConnections() throws {
+    func testTheEngineConfigHasNoTaskLimit() throws {
+        // the engine's pool closes the oldest flow first and every DNS lookup
+        // is a flow: a cap would close long-lived connections while browsing
         let key = DeviceKey(n: "phone", s: secret, e: "192.0.2.1:443", k: exitKey)
         let cache = FileManager.default.temporaryDirectory.appendingPathComponent("kestrel-cap-\(UUID())")
         defer { try? FileManager.default.removeItem(at: cache) }
         let prepared = try Engine.prepare(configJSON: key.clientConfig, cacheDirectory: cache)
         let cfg = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(prepared.utf8)) as? [String: Any])
-        #if os(iOS)
-        XCTAssertEqual(cfg["task_limit"] as? Int, Engine.iPhoneTaskLimit)
-        #else
-        XCTAssertTrue(cfg["task_limit"] == nil || cfg["task_limit"] is NSNull, "the Mac has memory to spare")
-        #endif
+        XCTAssertTrue(cfg["task_limit"] == nil || cfg["task_limit"] is NSNull)
         XCTAssertLessThanOrEqual(Engine.rpcBufferStart, 64 << 10, "the tunnel should not hold a megabyte per engine call")
+    }
+
+    func testARemovedConfigurationIsOnlyRebuiltAtLaunchOrWhenAsked() {
+        // the owner's Restore, Try Again or Connect: always
+        XCTAssertTrue(KeyBackup.shouldRebuild(ownerAsked: true, atLaunch: false, declinedBefore: true))
+        // at launch (a reset or restored device): yes, unless the prompt was declined
+        XCTAssertTrue(KeyBackup.shouldRebuild(ownerAsked: false, atLaunch: true, declinedBefore: false))
+        XCTAssertFalse(KeyBackup.shouldRebuild(ownerAsked: false, atLaunch: true, declinedBefore: true))
+        // removed while the app runs (on a wake or a return to the app): the owner's choice
+        XCTAssertFalse(KeyBackup.shouldRebuild(ownerAsked: false, atLaunch: false, declinedBefore: false))
+    }
+
+    @MainActor
+    func testRemoveWhileTheSettingsAreUnreadableLeavesTheAppSetUpAnew() async throws {
+        let model = TunnelModel()
+        model.keyStore = MemoryStore(try code())
+        model.settingsUnreadable = true
+        await model.forget()
+        XCTAssertFalse(model.settingsUnreadable, "the app must not keep waiting on settings it just removed")
+        XCTAssertNil(model.device)
+        UserDefaults.standard.removeObject(forKey: "removalPending")
+    }
+
+    @MainActor
+    func testTheMacReconnectsAtLaunchOnlyAfterAnUpdate() {
+        let model = TunnelModel()
+        let defaults = UserDefaults.standard
+        defer { defaults.removeObject(forKey: "upBeforeRelaunch") }
+        // an ordinary launch: nothing remembered, nothing to bring back
+        defaults.removeObject(forKey: "upBeforeRelaunch")
+        XCTAssertFalse(model.takeUpBeforeRelaunch())
+        // up just before an update relaunched the app: once
+        defaults.set(Date().timeIntervalSince1970, forKey: "upBeforeRelaunch")
+        XCTAssertTrue(model.takeUpBeforeRelaunch())
+        XCTAssertFalse(model.takeUpBeforeRelaunch(), "asking clears it")
+        // remembered long ago: not this launch's business
+        defaults.set(Date().timeIntervalSince1970 - 3600, forKey: "upBeforeRelaunch")
+        XCTAssertFalse(model.takeUpBeforeRelaunch())
     }
 }
 

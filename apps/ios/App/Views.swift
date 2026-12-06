@@ -195,7 +195,7 @@ struct HomeView: View {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         switch action {
         case .scanNewCode: scanning = true
-        case .tryAgain, .allowExtension: Task { await model.fix(action) }
+        case .tryAgain, .allowExtension, .restore: Task { await model.fix(action) }
         }
     }
 
@@ -272,6 +272,7 @@ extension FixAction {
         case .tryAgain: return "Try again"
         case .scanNewCode: return "Scan new code"
         case .allowExtension: return "Try again"
+        case .restore: return "Restore"
         }
     }
 }

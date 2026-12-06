@@ -103,7 +103,7 @@ struct MenuBarPanel: View {
         switch action {
         case .scanNewCode: SetupView.open(openWindow)
         case .allowExtension: TunnelExtension.openSettings()
-        case .tryAgain: Task { await model.fix(action) }
+        case .tryAgain, .restore: Task { await model.fix(action) }
         }
     }
 
