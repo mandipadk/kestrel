@@ -119,31 +119,160 @@ pub async fn raw_dns_respond(req: Bytes, filter: FilterOptions) -> anyhow::Resul
         .context("UDP DNS request timed out")?;
     }
 
-    static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
-        reqwest::Client::builder()
-            .timeout(DNS_REQUEST_TIMEOUT)
-            .resolve("cloudflare-dns.com", "1.1.1.1:0".parse().unwrap())
-            .http1_only()
-            .pool_max_idle_per_host(DNS_MAX_CONNECTIONS)
-            .pool_idle_timeout(Duration::from_secs(1))
-            .build()
-            .unwrap()
-    });
-
-    let start = Instant::now();
     // The idle pool setting does not cap active HTTP/1.1 requests. Hold a
-    // permit through the response body, sharing the timeout with queueing.
+    // permit through the response, sharing the timeout with queueing.
     let _slot = tokio::time::timeout(DNS_REQUEST_TIMEOUT, DNS_REQUEST_SLOTS.acquire())
         .await
-        .context("DNS-over-HTTPS connection pool wait timed out")?
-        .context("DNS-over-HTTPS connection pool closed")?;
-    let remaining = DNS_REQUEST_TIMEOUT
-        .checked_sub(start.elapsed())
-        .filter(|remaining| !remaining.is_zero())
-        .context("DNS-over-HTTPS connection pool wait timed out")?;
-    let resp = CLIENT
-        .post("https://cloudflare-dns.com/dns-query")
-        .timeout(remaining)
+        .context("DNS connection pool wait timed out")?
+        .context("DNS connection pool closed")?;
+    let start = preferred_upstream();
+    let (answered_by, resp) = first_answer(UPSTREAMS.len(), start, |i| {
+        let req = req.clone();
+        async move {
+            tokio::time::timeout(UPSTREAM_TIMEOUT, ask_upstream(i, req))
+                .await
+                .with_context(|| format!("{} timed out", UPSTREAMS[i].name()))?
+                .with_context(|| format!("{} failed", UPSTREAMS[i].name()))
+        }
+    })
+    .await?;
+    if answered_by != start {
+        tracing::warn!(
+            upstream = UPSTREAMS[answered_by].name(),
+            "DNS answered by a fallback upstream"
+        );
+    }
+    remember_upstream(start, answered_by);
+    Ok(resp)
+}
+
+/// Where the exit asks, in order, when no UDP server is configured.
+#[derive(Clone, Copy)]
+enum Upstream {
+    /// DNS over HTTPS to `host`, pinned to `ip`
+    Doh { host: &'static str, ip: [u8; 4] },
+    /// The box's own resolver (first nameserver in /etc/resolv.conf)
+    Local,
+}
+
+impl Upstream {
+    fn name(&self) -> String {
+        match self {
+            Upstream::Doh { host, ip } => format!("{host} ({})", Ipv4Addr::from(*ip)),
+            Upstream::Local => "the local resolver".into(),
+        }
+    }
+}
+
+const UPSTREAMS: [Upstream; 4] = [
+    Upstream::Doh {
+        host: "cloudflare-dns.com",
+        ip: [1, 1, 1, 1],
+    },
+    Upstream::Doh {
+        host: "cloudflare-dns.com",
+        ip: [1, 0, 0, 1],
+    },
+    Upstream::Doh {
+        host: "dns.quad9.net",
+        ip: [9, 9, 9, 9],
+    },
+    Upstream::Local,
+];
+
+/// How long one upstream gets before the next is asked.
+const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(2);
+/// After a fallback answered, how long before the first upstream is tried
+/// first again.
+const RETRY_FIRST_AFTER: Duration = Duration::from_secs(300);
+
+/// Which upstream answered last, and when: the next lookup starts there, so
+/// an outage costs one timeout, not one per lookup.
+static LAST_ANSWERED: LazyLock<std::sync::Mutex<(usize, Instant)>> =
+    LazyLock::new(|| std::sync::Mutex::new((0, Instant::now())));
+
+fn preferred_upstream() -> usize {
+    let (idx, at) = *LAST_ANSWERED.lock().unwrap();
+    if idx != 0 && at.elapsed() >= RETRY_FIRST_AFTER {
+        0
+    } else {
+        idx
+    }
+}
+
+/// Notes who answered a lookup that started at `started`. The clock restarts
+/// whenever a lookup had to fall back, so the first upstream is retried only
+/// after `RETRY_FIRST_AFTER` without a fallback.
+fn remember_upstream(started: usize, answered: usize) {
+    let mut last = LAST_ANSWERED.lock().unwrap();
+    if last.0 != answered || started != answered {
+        *last = (answered, Instant::now());
+    }
+}
+
+/// Asks `count` upstreams in turn, starting at `start`, and returns the first
+/// answer with the index that gave it.
+async fn first_answer<F, Fut>(count: usize, start: usize, mut attempt: F) -> anyhow::Result<(usize, Bytes)>
+where
+    F: FnMut(usize) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<Bytes>>,
+{
+    let mut errors = Vec::new();
+    for k in 0..count {
+        let i = (start + k) % count;
+        match attempt(i).await {
+            Ok(resp) => return Ok((i, resp)),
+            Err(err) => errors.push(format!("{err:#}")),
+        }
+    }
+    anyhow::bail!("every DNS upstream failed: {}", errors.join("; "))
+}
+
+async fn ask_upstream(idx: usize, req: Bytes) -> anyhow::Result<Bytes> {
+    static CLIENTS: LazyLock<Vec<Option<reqwest::Client>>> = LazyLock::new(|| {
+        UPSTREAMS
+            .iter()
+            .map(|u| match u {
+                Upstream::Doh { host, ip } => Some(
+                    reqwest::Client::builder()
+                        .timeout(UPSTREAM_TIMEOUT)
+                        .resolve(host, SocketAddr::from((*ip, 0)))
+                        .http1_only()
+                        .pool_max_idle_per_host(DNS_MAX_CONNECTIONS)
+                        .pool_idle_timeout(Duration::from_secs(1))
+                        .build()
+                        .unwrap(),
+                ),
+                Upstream::Local => None,
+            })
+            .collect()
+    });
+    match (UPSTREAMS[idx], &CLIENTS[idx]) {
+        (Upstream::Doh { host, .. }, Some(client)) => doh_query(client, host, req).await,
+        _ => udp::respond(local_resolver(), req).await,
+    }
+}
+
+/// The box's resolver: the first nameserver in /etc/resolv.conf.
+fn local_resolver() -> SocketAddr {
+    static LOCAL: LazyLock<SocketAddr> = LazyLock::new(|| {
+        std::fs::read_to_string("/etc/resolv.conf")
+            .ok()
+            .and_then(|conf| {
+                conf.lines()
+                    .filter_map(|l| l.trim().strip_prefix("nameserver"))
+                    .find_map(|ip| ip.trim().parse::<IpAddr>().ok())
+            })
+            .map(|ip| SocketAddr::new(ip, 53))
+            .unwrap_or_else(|| "127.0.0.53:53".parse().unwrap())
+    });
+    *LOCAL
+}
+
+async fn doh_query(client: &reqwest::Client, host: &str, req: Bytes) -> anyhow::Result<Bytes> {
+    let start = Instant::now();
+    let resp = client
+        .post(format!("https://{host}/dns-query"))
         .body(req)
         .header("content-type", "application/dns-message")
         .send()
@@ -173,6 +302,28 @@ pub async fn raw_dns_respond(req: Bytes, filter: FilterOptions) -> anyhow::Resul
             start.elapsed()
         )
     })
+}
+
+/// Puts the A and AAAA answers together. A failed AAAA lookup (common: some
+/// names have none, some servers fumble them) doesn't sink the A answer;
+/// only both failing is an error.
+fn merge_lookups(
+    a: anyhow::Result<Vec<SocketAddr>>,
+    aaaa: anyhow::Result<Vec<SocketAddr>>,
+) -> anyhow::Result<Vec<SocketAddr>> {
+    match (a, aaaa) {
+        (Ok(a), Ok(aaaa)) => Ok(aaaa.into_iter().chain(a).collect()),
+        (Ok(a), Err(err)) => {
+            tracing::debug!(err = %format_args!("{err:#}"), "AAAA lookup failed; using A");
+            Ok(a)
+        }
+        (Err(err), Ok(aaaa)) if aaaa.is_empty() => Err(err),
+        (Err(err), Ok(aaaa)) => {
+            tracing::debug!(err = %format_args!("{err:#}"), "A lookup failed; using AAAA");
+            Ok(aaaa)
+        }
+        (Err(err), Err(_)) => Err(err),
+    }
 }
 
 pub async fn dns_resolve(name: &str, filter: FilterOptions) -> anyhow::Result<Vec<SocketAddr>> {
@@ -216,9 +367,7 @@ pub async fn dns_resolve(name: &str, filter: FilterOptions) -> anyhow::Result<Ve
             .await;
 
             // Merge the results
-            let mut ips = vec![];
-            ips.extend_from_slice(&res_aaaa?);
-            ips.extend_from_slice(&res_a?);
+            let ips = merge_lookups(res_a, res_aaaa)?;
 
             tracing::debug!(name, ?ips, "ips received!");
             anyhow::Ok(ips)
@@ -287,7 +436,76 @@ fn parse_dns_response(packet_data: &[u8], port: u16) -> anyhow::Result<Vec<Socke
 
 #[cfg(test)]
 mod tests {
-    use super::dns_resolve;
+    use super::*;
+
+    #[test]
+    fn a_failed_aaaa_lookup_keeps_the_a_answer() {
+        let v4: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let v6: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        let fail = || Err(anyhow::anyhow!("SERVFAIL"));
+        assert_eq!(merge_lookups(Ok(vec![v4]), fail()).unwrap(), vec![v4]);
+        assert_eq!(merge_lookups(Ok(vec![v4]), Ok(vec![v6])).unwrap(), vec![v6, v4]);
+        assert_eq!(merge_lookups(fail(), Ok(vec![v6])).unwrap(), vec![v6]);
+        assert!(merge_lookups(fail(), Ok(vec![])).is_err());
+        assert!(merge_lookups(fail(), fail()).is_err());
+    }
+
+    #[test]
+    fn dns_falls_back_through_the_upstreams_in_order() {
+        geph5_rt::block_on(async {
+            let asked = std::sync::Mutex::new(Vec::new());
+            // the first two are down, the third answers
+            let (by, resp) = first_answer(4, 0, |i| {
+                asked.lock().unwrap().push(i);
+                async move {
+                    if i < 2 {
+                        anyhow::bail!("down")
+                    }
+                    Ok(Bytes::from_static(b"answer"))
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!((by, &resp[..]), (2, &b"answer"[..]));
+            assert_eq!(*asked.lock().unwrap(), vec![0, 1, 2]);
+
+            // starting from the last one that answered, wrapping around
+            asked.lock().unwrap().clear();
+            let (by, _) = first_answer(4, 3, |i| {
+                asked.lock().unwrap().push(i);
+                async move {
+                    if i == 3 {
+                        anyhow::bail!("down")
+                    }
+                    Ok(Bytes::new())
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(by, 0);
+            assert_eq!(*asked.lock().unwrap(), vec![3, 0]);
+
+            // all down: one error naming them all
+            let err = first_answer(2, 0, |_| async { anyhow::bail!("down") })
+                .await
+                .unwrap_err();
+            assert_eq!(err.to_string().matches("down").count(), 2);
+        })
+    }
+
+    #[test]
+    fn every_doh_fallback_answers() {
+        // live: each upstream on its own resolves a real name
+        geph5_rt::block_on(async {
+            let q = build_dns_query("example.com", false).unwrap();
+            for i in 0..UPSTREAMS.len() {
+                let resp = ask_upstream(i, q.clone()).await.unwrap_or_else(|e| {
+                    panic!("{} did not answer: {e:#}", UPSTREAMS[i].name())
+                });
+                assert!(!parse_dns_response(&resp, 443).unwrap().is_empty(), "{}", UPSTREAMS[i].name());
+            }
+        })
+    }
 
     #[test]
     fn resolve_google() {

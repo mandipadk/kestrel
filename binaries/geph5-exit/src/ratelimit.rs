@@ -36,6 +36,21 @@ pub fn get_load() -> f32 {
     cpu.max(speed).max(mem)
 }
 
+/// Whether limits tighten as the box gets busy: only on public exits. A
+/// Kestrel exit (no broker) shares its server with other work, so the box's
+/// CPU or memory must not slow the owner's devices down.
+pub fn scales_with_load() -> bool {
+    CONFIG_FILE.get().is_some_and(|c| c.broker.is_some())
+}
+
+/// How much each byte counts against the limit under the current load.
+fn load_multiplier(scales: bool, load: impl FnOnce() -> f32) -> f32 {
+    if !scales {
+        return 1.0;
+    }
+    ((1.0 / (1.0 - load().min(0.999)) - 1.0) / 2.0).max(1.0)
+}
+
 pub fn get_kbps() -> f32 {
     CURRENT_SPEED.load(Ordering::Relaxed) / 1000.0
 }
@@ -163,8 +178,8 @@ impl RateLimiter {
             return;
         }
         if let Some(inner) = &self.inner {
-            let multiplier = (1.0 / (1.0 - get_load().min(0.999)) - 1.0) / 2.0;
-            let rate_limited_bytes = (bytes as f32 * multiplier.max(1.0)).min(100000.0);
+            let multiplier = load_multiplier(scales_with_load(), get_load);
+            let rate_limited_bytes = (bytes as f32 * multiplier).min(100000.0);
             let out_of_bw =
                 self.bw_enabled.load(Ordering::SeqCst) && self.bw_account.consume_bw(bytes) == 0;
             let limiter = if out_of_bw {
@@ -218,4 +233,18 @@ fn burst_size(limit_kb: u32) -> NonZeroU32 {
             .saturating_mul(1024),
     )
     .unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::load_multiplier;
+
+    #[test]
+    fn a_kestrel_exit_ignores_the_box_load() {
+        // never even reads the load
+        assert_eq!(load_multiplier(false, || panic!("load read")), 1.0);
+        // a public exit still charges more when busy, and never less
+        assert_eq!(load_multiplier(true, || 0.1), 1.0);
+        assert!(load_multiplier(true, || 0.95) > 5.0);
+    }
 }

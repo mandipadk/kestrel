@@ -327,7 +327,6 @@ fn main() -> anyhow::Result<()> {
         .init();
     tracing::info!("process requested THP disable");
 
-    std::thread::spawn(update_load_loop);
     tracing::info!("**** START GEPH EXIT ****");
     let args = CliArgs::parse();
     let config: ConfigFile = serde_saphyr::from_slice(&std::fs::read(args.config)?)?;
@@ -339,6 +338,11 @@ fn main() -> anyhow::Result<()> {
         );
     }
     CONFIG_FILE.set(config).ok().unwrap();
+    // Kestrel exits don't scale their limits by the box's load, so they
+    // needn't scan /proc ten times a second to measure it
+    if crate::ratelimit::scales_with_load() {
+        std::thread::spawn(update_load_loop);
+    }
 
     #[cfg(target_env = "musl")]
     jemalloc_profile::start()?;
