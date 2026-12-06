@@ -13,7 +13,7 @@ on:
   workflow_dispatch:
     inputs:
       testflight:
-        description: Upload the iPhone build to TestFlight and publish the Mac .dmg
+        description: Upload the iPhone build to TestFlight and publish the Mac .dmg (branch kestrel only)
         type: boolean
         default: true
   push:
@@ -340,7 +340,7 @@ jobs:
       # a feed and its .dmg never disagree. It is tested there before mac-latest
       # moves to it.
       - name: Stage the release
-        if: steps.devid.outputs.ready == 'true' && (github.event_name == 'push' || inputs.testflight)
+        if: steps.devid.outputs.ready == 'true' && github.ref == 'refs/heads/kestrel' && (github.event_name == 'push' || inputs.testflight)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -349,7 +349,7 @@ jobs:
             --title "Kestrel for Mac, build $BUILD_NUMBER" --notes-file "$RUNNER_TEMP/notes.md"
           gh release upload "$TAG" "$RUNNER_TEMP/Kestrel.dmg" "$RUNNER_TEMP/feed/appcast.xml" "$RUNNER_TEMP/feed/appcast-tampered.xml" --clobber
       - name: Update test (an older Kestrel updates itself to this build)
-        if: steps.devid.outputs.ready == 'true' && (github.event_name == 'push' || inputs.testflight)
+        if: steps.devid.outputs.ready == 'true' && github.ref == 'refs/heads/kestrel' && (github.event_name == 'push' || inputs.testflight)
         run: |
           MNT=$(mktemp -d)
           hdiutil attach -nobrowse -readonly -mountpoint "$MNT" "$RUNNER_TEMP/Kestrel.dmg" >/dev/null
@@ -361,7 +361,7 @@ jobs:
       # apps/HOLD: build and test everything (staging and the update test too)
       # but release nothing, until the owner's exits are ready for the new apps
       - name: Publish for the Kestrel page and in-app updates
-        if: steps.devid.outputs.ready == 'true' && (github.event_name == 'push' || inputs.testflight) && hashFiles('apps/HOLD') == ''
+        if: steps.devid.outputs.ready == 'true' && github.ref == 'refs/heads/kestrel' && (github.event_name == 'push' || inputs.testflight) && hashFiles('apps/HOLD') == ''
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -495,7 +495,7 @@ jobs:
             echo "::error::the tunnel extension links a library that is not part of iOS"; exit 1
           fi
       - name: Upload to TestFlight
-        if: (github.event_name == 'push' || inputs.testflight) && hashFiles('apps/HOLD') == ''
+        if: github.ref == 'refs/heads/kestrel' && (github.event_name == 'push' || inputs.testflight) && hashFiles('apps/HOLD') == ''
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
