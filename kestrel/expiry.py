@@ -135,14 +135,19 @@ def main():
                 print("WOULD LIST", e[2])
         return
     listed = set(state.get("listed", []))
-    events = [e for e in events if e[0] == "open" or e[1] in listed]
-    state = {"dates": dates, "listed": sorted(e[1] for e in events if e[0] == "open")}
+    for what, key, text in events:
+        if what == "clear" and key not in listed:
+            continue
+        ok = subprocess.run([os.path.join(K, "notify.sh"), f"--{what}", key, text], timeout=60).returncode == 0
+        if ok and what == "open":
+            listed.add(key)
+        elif ok:
+            listed.discard(key)
+    state = {"dates": dates, "listed": sorted(listed)}
     for path, data in ((STATE, state), (LATEST, {"at": today.isoformat(), "dates": dates, "sources": notes})):
         tmp = path + ".tmp"
         json.dump(data, open(tmp, "w"), indent=2)
         os.replace(tmp, path)
-    for what, key, text in events:
-        subprocess.run([os.path.join(K, "notify.sh"), f"--{what}", key, text], timeout=60)
 
 
 if __name__ == "__main__":

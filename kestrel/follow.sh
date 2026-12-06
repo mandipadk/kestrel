@@ -29,7 +29,8 @@ fail() {
   exit 1
 }
 
-SHA=$(ssh -o BatchMode=yes -o ConnectTimeout=8 frankfurt 'basename "$(readlink -f /opt/kestrel/current)"') || fail "could not reach Frankfurt"
+# last-good, not current: mid-deploy, current is a release not yet proven live
+SHA=$(ssh -o BatchMode=yes -o ConnectTimeout=8 frankfurt 'basename "$(readlink -f /opt/kestrel/last-good)"') || fail "could not reach Frankfurt"
 [[ $SHA =~ ^[0-9a-f]{12}$ ]] || fail "Frankfurt reported an odd release name: $SHA"
 CUR=$(basename "$(readlink -f $OPT/current)" 2>/dev/null || true)
 

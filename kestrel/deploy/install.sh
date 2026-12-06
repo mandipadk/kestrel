@@ -3,6 +3,9 @@
 # Expects a built release at /opt/kestrel/current (see kestrel/sync.sh --install-only).
 set -euo pipefail
 SRC=$(cd "$(dirname "$0")" && pwd)
+# the units point at the checkout this runs from: only the live one
+[[ $SRC == /home/ubuntu/code/kestrel/kestrel/deploy || -n ${KESTREL_ANY_CHECKOUT:-} ]] \
+  || { echo "run this from /home/ubuntu/code/kestrel (the live checkout), not $SRC" >&2; exit 1; }
 
 id kestrel >/dev/null 2>&1 || useradd --system --home-dir /var/lib/kestrel --shell /usr/sbin/nologin kestrel
 usermod -aG kestrel ubuntu

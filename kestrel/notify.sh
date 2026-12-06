@@ -12,6 +12,7 @@ case ${1:-} in
   *) what=note; key=""; msg=${1:?message} ;;
 esac
 echo "$(date -u +%FT%TZ) $what${key:+ $key} $msg" >> /var/lib/kestrel/reports/notifications.log 2>/dev/null
+# exits non-zero if it couldn't be recorded, so callers can try again
 if [[ $what == note ]]; then
   python3 "$K/problems.py" note "$msg"
 else

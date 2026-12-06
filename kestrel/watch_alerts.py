@@ -3,8 +3,8 @@
 
   watch_alerts.py <watch.jsonl> <watch-down.json> <city>
 
-Prints one "PROBLEM<tab>open|clear<tab><key><tab><text>" line per change,
-for notify.sh (the Problems list on the Kestrel page). Two checks in a row (10
+Each change goes on the Problems list of the Kestrel page (notify.sh); one
+that couldn't be recorded is tried again at the next check. Two checks in a row (10
 minutes) decide:
   - nothing answers (direct and disguised both fail): the exit is down
   - only the disguised path fails, or only the direct one: that path is down
@@ -15,6 +15,7 @@ what was reported: {"<city>": since, "<city> disguised": since, ...}.
 """
 import json
 import os
+import subprocess
 import sys
 
 TEST = """
@@ -110,9 +111,18 @@ def main():
         down = json.load(open(down_file))
     except Exception:
         down = {}
+    before = dict(down)
     evs, down = events(mine, down, city)
+    notify = os.path.join(os.path.dirname(os.path.abspath(__file__)), "notify.sh")
     for what, key, text in evs:
-        print(f"PROBLEM\t{what}\twatch {key}\t{text}")
+        print(what.upper(), key, text)
+        # not recorded on the list: try again next check
+        if subprocess.run([notify, f"--{what}", f"watch {key}", text], timeout=60).returncode != 0:
+            print("note: could not record it; trying again next check")
+            if key in before:
+                down[key] = before[key]
+            else:
+                down.pop(key, None)
     tmp = down_file + ".tmp"
     json.dump(down, open(tmp, "w"))
     os.replace(tmp, down_file)

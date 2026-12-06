@@ -14,7 +14,9 @@
 # test on a throwaway exit. After the restart the live lockdown test and the
 # packet path test (pages through the engine, as the apps run it) must pass,
 # or the previous release comes straight back. last-good always points at a
-# release that passed on the live service. Reports go to
+# release that passed on the live service, and a failure (or the run being
+# stopped after the switch) puts last-good back. Run it in tmux or with
+# systemd-run so a dropped connection doesn't cut it short. Reports go to
 # /var/lib/kestrel/reports/latest-deploy.json; a failure also tells the owner.
 set -uo pipefail
 export PATH="$HOME/.cargo/bin:$PATH"
@@ -130,15 +132,20 @@ if [[ $DRY == 1 ]]; then
 fi
 
 step "install release $SHA"
+[[ $SHA != "$CUR" ]] || fail "$SHA is already running; nothing to deploy"
+[[ $CUR == "$GOOD" ]] || echo "note: the running release $CUR is not last-good ($GOOD); a failure rolls back to $GOOD"
 REL=$OPT/releases/$SHA
-if [[ $SHA == "$CUR" ]]; then
-  echo "$SHA is already running; reinstalling it"
-fi
 mkdir -p "$REL.new"
 for b in geph5-exit geph5-client kestrelctl; do install -m 0755 "$STAGE/$b" "$REL.new/$b"; done
-PREV=$(readlink $OPT/current)
-# the running release's folder is never replaced in place
-if [[ $SHA == "$CUR" ]]; then rm -rf "$REL.new"; else rm -rf "$REL"; mv "$REL.new" "$REL"; fi
+rm -rf "$REL"; mv "$REL.new" "$REL"
+# a failure, or this run being stopped, puts last-good back
+BACK=releases/$GOOD
+rollback() {
+  ln -sfn "$BACK" $OPT/current.new && mv -T $OPT/current.new $OPT/current
+  sudo -n /usr/bin/systemctl restart geph-exit
+  sleep 4
+}
+trap 'echo "stopped mid-deploy; putting $GOOD back"; rollback; report failed "deploy of $SHA was stopped; $GOOD is back"; "$K/notify.sh" "Kestrel deploy of $SHA was stopped part way; $GOOD is running again." || true; exit 1' INT TERM HUP
 ln -sfn "releases/$SHA" $OPT/current.new && mv -T $OPT/current.new $OPT/current
 
 step "restart geph-exit"
@@ -147,18 +154,18 @@ sleep 4
 step "live checks"
 if live_checks; then
   ln -sfn "releases/$SHA" $OPT/last-good.new && mv -T $OPT/last-good.new $OPT/last-good
-  # keep the five newest releases (and always current and last-good)
+  trap - INT TERM HUP
+  # keep the five newest releases (and always the new one and the one before)
   ls -1t $OPT/releases | tail -n +6 | while read -r old; do
-    [[ $old == "$SHA" || "releases/$old" == "$PREV" ]] || rm -rf "${OPT:?}/releases/$old"
+    [[ $old == "$SHA" || $old == "$GOOD" ]] || rm -rf "${OPT:?}/releases/$old"
   done
   msg="Frankfurt runs $SHA (was $CUR). Tests, lockdown and page loads through the engine passed."
 else
-  echo "live checks failed; rolling back to $PREV"
-  ln -sfn "$PREV" $OPT/current.new && mv -T $OPT/current.new $OPT/current
-  sudo -n /usr/bin/systemctl restart geph-exit
-  sleep 4
+  echo "live checks failed; rolling back to $GOOD"
+  rollback
+  trap - INT TERM HUP
   if systemctl is-active --quiet geph-exit && "$T/lockdown-test.sh" --live >/dev/null; then back="it runs again"; else back="it is NOT healthy either"; fi
-  fail "$SHA failed its live checks on Frankfurt, so ${PREV#releases/} is back ($back)"
+  fail "$SHA failed its live checks on Frankfurt, so $GOOD is back ($back)"
 fi
 
 if [[ $FOLLOW == 1 ]]; then

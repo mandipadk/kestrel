@@ -9,6 +9,9 @@ set -euo pipefail
 CITY=${1:?usage: install-second-exit.sh <city> <country code>}
 COUNTRY=${2:?usage: install-second-exit.sh <city> <country code>}
 SRC=$(cd "$(dirname "$0")" && pwd)
+# the units point at the checkout this runs from: only the live one
+[[ $SRC == /home/ubuntu/kestrel-exit/kestrel/deploy || -n ${KESTREL_ANY_CHECKOUT:-} ]] \
+  || { echo "run this from /home/ubuntu/kestrel-exit (the live checkout), not $SRC" >&2; exit 1; }
 K=$(cd "$SRC/.." && pwd)
 as_ubuntu() { sudo -u ubuntu -H "$@"; }
 

@@ -108,17 +108,15 @@ if [[ -f /etc/systemd/system/kestrel-devices.timer ]]; then
   age=$(( NOW - $(stat -c %Y "$PULLED" 2>/dev/null || echo 0) ))
   if (( age > 600 )); then
     if [[ ! -e $STALE ]]; then
-      touch "$STALE"
       if [[ -e $PULLED ]]; then since="for $((age / 60)) minutes"; else since="(no successful copy on record)"; fi
-      printf 'PROBLEM\topen\tdevices %s\t%s\n' "$HERE" "Kestrel $HERE: the device list copy from Frankfurt has not succeeded $since. New devices and revoked keys don't reach this exit until it does." >> "$WORK/out.txt"
+      # marked as reported only once it is on the list
+      "$K/notify.sh" --open "devices $HERE" "Kestrel $HERE: the device list copy from Frankfurt has not succeeded $since. New devices and revoked keys don't reach this exit until it does." \
+        && touch "$STALE"
     fi
   elif [[ -e $STALE ]]; then
-    printf 'PROBLEM\tclear\tdevices %s\t%s\n' "$HERE" "Kestrel $HERE: the device list copy from Frankfurt works again." >> "$WORK/out.txt"
-    rm -f "$STALE"
+    "$K/notify.sh" --clear "devices $HERE" "Kestrel $HERE: the device list copy from Frankfurt works again." && rm -f "$STALE"
   fi
 fi
-
-grep $'^PROBLEM\t' "$WORK/out.txt" | while IFS=$'\t' read -r _ what key msg; do "$K/notify.sh" "--$what" "$key" "$msg" || true; done
 
 # keep 30 days
 python3 - "$LOG" "$((NOW - KEEP_SECS))" <<'PY'

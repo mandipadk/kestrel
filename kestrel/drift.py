@@ -178,14 +178,21 @@ def main():
         state = json.load(open(STATE))
     except Exception:
         state = {}
+    before = state
     events, state = decide(results, state, now)
+    for what, key, text in events:
+        print(what.upper(), key, text)
+        if subprocess.run([os.path.join(K, "notify.sh"), f"--{what}", key, text], timeout=60).returncode != 0:
+            # not recorded on the list: keep the old record, try again next hour
+            k = key[len("drift "):]
+            if k in before:
+                state[k] = before[k]
+            else:
+                state.pop(k, None)
     for path, data in ((STATE, state), (LATEST, {"at": now, "results": {k: {"status": s, "detail": d} for k, (s, d) in results.items()}})):
         tmp = path + ".tmp"
         json.dump(data, open(tmp, "w"), indent=2)
         os.replace(tmp, path)
-    for what, key, text in events:
-        print(what.upper(), key, text)
-        subprocess.run([os.path.join(K, "notify.sh"), f"--{what}", key, text], timeout=60)
 
 
 if __name__ == "__main__":

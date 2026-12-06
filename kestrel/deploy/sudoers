@@ -1,2 +1,4 @@
-# Kestrel pipelines (run as ubuntu) may restart the exit and check the firewall, nothing else.
+# Kestrel pipelines (run as ubuntu) may restart the exit and check the firewall. On the
+# Oracle images ubuntu also has full sudo, which deploy-release.sh and sync.sh rely on
+# (the probe key, the packet path test, starting Chicago's follow).
 ubuntu ALL=(root) NOPASSWD: /usr/bin/systemctl restart geph-exit, /usr/local/sbin/kestrel-firewall check

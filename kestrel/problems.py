@@ -22,10 +22,14 @@ KEEP = 14 * 86400
 
 
 def load():
+    """The list; a missing file is an empty list, an unreadable one an error
+    (never silently replaced)."""
     try:
-        return json.load(open(PATH))
-    except Exception:
+        f = open(PATH)
+    except FileNotFoundError:
         return []
+    with f:
+        return json.load(f)
 
 
 def update(fn):
