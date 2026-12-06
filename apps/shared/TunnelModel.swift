@@ -285,6 +285,7 @@ final class TunnelModel: ObservableObject {
     }
 
     private func rebuildIfMissing() async {
+        guard !forgetting else { return }
         let hasKey = (manager?.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["key"] != nil
         guard let (key, raw) = KeyBackup.codeToRebuild(configurationReadable: !settingsUnreadable, hasKey: hasKey,
                                                        backup: keyStore.read()) else { return }
@@ -1041,6 +1042,8 @@ final class TunnelModel: ObservableObject {
     /// trusted Wi-Fi from taking the connection down while it lasts.
     func connect() async {
         guard manager != nil else { return }
+        // turning off during any of the waits below wins
+        let began = Date()
         error = nil
         errorAction = nil
         errorFromDrop = false
@@ -1069,8 +1072,8 @@ final class TunnelModel: ObservableObject {
         if m.connection.status.isActive { return }
         // a start that reaches the previous tunnel as it leaves (off and on
         // again quickly) fails at once: try again rather than give up
+        if ownerStopped(since: began) { return }
         restarting = true
-        let began = Date()
         let up = await Reconnector.ensureUp(SystemConnection(m.connection), keepGoing: { [weak self] in
             !(self?.ownerStopped(since: began) ?? true)
         })
@@ -1303,26 +1306,27 @@ final class TunnelModel: ObservableObject {
 
     /// Removes the key: the VPN configuration and the Keychain copy.
     func forget() async {
-        // the copy goes even if the configuration is already gone
-        keyStore.delete()
-        guard manager != nil else { return }
+        // Before the first await: a save, a rebuild or a re-read under way
+        // must find no device to save and no copy to rebuild it from, and a
+        // start under way stops trying.
         forgetting = true
         defer { forgetting = false }
-        // a save that started before or waits behind this one must not
-        // bring the device back
         generation += 1
-        // before the first await: a status change during the removal must
-        // find no device to save, and no copy to rebuild it from
         device = nil
         keyStore.delete()
         configTask?.cancel()
         ownerStoppedAt = Date()
         // a save in flight finishes first, so the removal comes after it
         _ = await waitForInstall()
-        guard let m = manager else { return }
-        stopping = true
-        m.connection.stopVPNTunnel()
-        try? await m.removeFromPreferences()
+        // a rebuild that saved meanwhile left its configuration unadopted: find it
+        var m = manager
+        if m == nil, case .manager(let found) = await Self.savedManager() { m = found }
+        if let m {
+            stopping = true
+            m.connection.stopVPNTunnel()
+            try? await m.removeFromPreferences()
+        }
+        keyStore.delete()
         manager = nil
         report = nil
         onDemand = false

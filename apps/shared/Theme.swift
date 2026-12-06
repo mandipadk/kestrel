@@ -112,6 +112,12 @@ extension TunnelModel {
     var statusLine: String {
         if notReachingExit { return "Not reaching any exit, so nothing gets through yet." }
         if let since = connectedSince, isOn {
+            #if os(iOS)
+            // the app can't put the trusted-Wi-Fi rule back while it isn't open
+            if connectedByHand {
+                return "Private since \(since.formatted(date: .omitted, time: .shortened)). Stays on at home until you turn it off."
+            }
+            #endif
             return "Private since \(since.formatted(date: .omitted, time: .shortened))."
         }
         guard isBusy else { return "Your traffic goes the usual way." }
@@ -120,6 +126,7 @@ extension TunnelModel {
 
     /// How the link to the exit looks on the wire.
     var linkDescription: String {
+        if notReachingExit { return "Waiting for an exit" }
         guard isOn else { return "Hidden when connected" }
         guard let report else { return "checking…" }
         let wire = report.link == "disguised" ? "Disguised" : report.stealth ? "Hidden" : "Plain"
