@@ -259,7 +259,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         log.info("network changed: \(previous, privacy: .public) -> \(key, privacy: .public)")
         // a change comes in bursts (interface, then gateway): act once it settles
         pendingChange?.cancel()
-        let work = DispatchWorkItem { [weak self] in self?.networkChanged("network change") }
+        let work = DispatchWorkItem { [weak self] in self?.networkChanged("network-change") }
         pendingChange = work
         queue.asyncAfter(deadline: .now() + 1, execute: work)
     }

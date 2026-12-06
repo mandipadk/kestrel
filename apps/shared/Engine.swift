@@ -180,9 +180,10 @@ enum Engine {
 
     /// The engine's method for "the network changed (or the device woke):
     /// drop sessions that may be dead and dial again now", given the
-    /// disguised addresses looked up afresh on the new network. It is being
-    /// added to the engine; until then the engine answers "method not found"
-    /// and `networkChanged` returns false.
+    /// disguised addresses looked up afresh on the new network. Params:
+    /// `[{"reason", "disguise_addrs": {"<city>": ["ip:port"]}}]`; the engine
+    /// answers `{closed_sessions, disguise_addrs_set, errors}`. An engine
+    /// without it answers "method not found" and `networkChanged` returns false.
     static let networkChangedMethod = "kestrel_network_changed"
 
     /// Tells the engine the network changed (see `networkChangedMethod`).
