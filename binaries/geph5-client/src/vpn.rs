@@ -62,6 +62,9 @@ pub async fn vpn_loop(ctx: &AnyCtx<crate::Config>) -> anyhow::Result<()> {
         .kestrel_device
         .as_ref()
         .and_then(|d| d.vpn_mtu)
+        // never below IPv6's minimum: the UDP payload limit below subtracts
+        // the headers from it
+        .map(|mtu| mtu.max(1280))
         .unwrap_or(if cfg!(any(target_os = "ios", target_os = "macos")) {
             1450
         } else {

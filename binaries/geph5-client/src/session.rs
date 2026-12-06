@@ -364,7 +364,10 @@ impl SessionPool {
     fn insert(&self, session: Arc<ConnectedSession>) {
         // Kestrel: the device moved to another exit while this one connected
         if !session.on_exit_in_use() {
-            session.retire();
+            session.mux.kill(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "the device moved to another exit",
+            ));
         }
         self.inner.lock().sessions.push(session);
         self.notify_state();
@@ -620,21 +623,13 @@ pub(crate) fn has_connected_sessions(ctx: &AnyCtx<Config>) -> bool {
 }
 
 impl SessionPool {
-    /// Kestrel: drains every session that is no longer on the exit in use
-    /// (their open streams finish; new ones go to the new exit).
-    fn retire_off_exit(&self) {
-        let inner = self.inner.lock();
-        let mut retired = 0;
-        for s in inner.sessions.iter().filter(|s| !s.on_exit_in_use()) {
-            if !s.is_draining() {
-                s.retire();
-                retired += 1;
-            }
-        }
-        drop(inner);
-        if retired > 0 {
-            tracing::info!(retired, "draining sessions on the exit we left");
-            self.notify_state();
+    /// Kestrel: ends every session that is no longer on the exit in use, open
+    /// streams and all, so sites never see the device at two addresses (the
+    /// apps reconnect those streams through the new exit).
+    fn close_off_exit(&self) {
+        let closed = self.kill_where(|s| !s.on_exit_in_use(), "the device moved to another exit");
+        if closed > 0 {
+            tracing::info!(closed, "closed the sessions on the exit we left");
         }
     }
 
@@ -652,9 +647,9 @@ impl SessionPool {
     }
 }
 
-/// Kestrel: the exit in use changed; sessions on the old one drain.
+/// Kestrel: the exit in use changed; sessions on the old one close.
 pub(crate) fn exit_switched(ctx: &AnyCtx<Config>) {
-    ctx.get(SESSION_POOL).retire_off_exit();
+    ctx.get(SESSION_POOL).close_off_exit();
 }
 
 /// Kestrel: ends every session, so new ones are dialled with what the engine
@@ -1348,7 +1343,11 @@ async fn finish_session(
     // Register session metadata before exposing the session to the pool.
     mux.open(&serde_json::to_vec(&ctx.init().sess_metadata)?)
         .await
-        .inspect_err(|_| ctx.get(EARLY_DEATHS).record(addr, connected_at.elapsed()))?;
+        .inspect_err(|_| {
+            if kestrel_exit.is_none() {
+                ctx.get(EARLY_DEATHS).record(addr, connected_at.elapsed())
+            }
+        })?;
 
     let exit_pubkey = pubkey.to_bytes();
     let accounting = ctx.get(SESSION_POOL).accountant_for(exit_pubkey);
@@ -1433,7 +1432,12 @@ async fn drive_session(ctx: AnyCtx<Config>, session: Arc<ConnectedSession>) {
                 err = %err_msg,
                 "session died"
             );
-            if lifetime >= Duration::from_secs(5 * 60) {
+            // Kestrel: a device's own exits get no early-death delay: it
+            // would cancel the exit in use's head start (sessions end early
+            // on every wake or network change) and flip the device to the
+            // other exit
+            if session.is_kestrel() {
+            } else if lifetime >= Duration::from_secs(5 * 60) {
                 ctx.get(EARLY_DEATHS).record_healthy(session.bridge_addr);
             } else if !session.mux.is_alive() {
                 ctx.get(EARLY_DEATHS).record(session.bridge_addr, lifetime);
@@ -1991,5 +1995,48 @@ mod tests {
             .expect("drive_session should exit promptly after kill")
             .unwrap();
         assert_eq!(pool.snapshot().total_count, 0);
+    }
+
+    #[tokio::test]
+    async fn sessions_on_the_exit_left_close_and_new_streams_avoid_them() {
+        let pool = SessionPool::new();
+        let slot = Arc::new(AtomicUsize::new(0));
+        let on = |id, idx| {
+            let (s, p) = dummy_session(id, [6; 32], Instant::now());
+            let s = Arc::new(ConnectedSession {
+                mux: s.mux.clone(),
+                id: s.id,
+                exit_pubkey: s.exit_pubkey,
+                exit_label: s.exit_label.clone(),
+                bridge_addr: s.bridge_addr,
+                connected_info: s.connected_info.clone(),
+                connected_at: s.connected_at,
+                accounting: s.accounting.clone(),
+                uses: Arc::new(SessionUseCounter::new()),
+                pending_opens: AtomicUsize::new(0),
+                latency: Mutex::new(LatencyTracker::default()),
+                state: Mutex::new(SessionState::Active),
+                retire_notify: async_event::Event::new(),
+                kestrel_exit: Some((idx, slot.clone())),
+            });
+            (s, p)
+        };
+        let (old, _p1) = on(1, 0);
+        pool.insert(old.clone());
+        let _stream = old.uses.acquire();
+        // the device moves to exit 1
+        slot.store(1, Ordering::SeqCst);
+        assert!(!old.is_active(), "a session on the old exit still takes streams");
+        pool.close_off_exit();
+        assert!(!old.mux.is_alive(), "the old exit's session (and its streams) must close");
+        assert!(pool.select_session(None, false).is_none());
+        // a session that connected to the old exit just as it changed is
+        // never offered, and closes too
+        let (late, _p2) = on(2, 0);
+        pool.insert(late.clone());
+        assert!(!late.mux.is_alive());
+        let (new, _p3) = on(3, 1);
+        pool.insert(new.clone());
+        assert_eq!(pool.select_session(None, false).unwrap().0.id, 3);
     }
 }
