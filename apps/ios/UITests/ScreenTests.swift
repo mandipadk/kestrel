@@ -23,6 +23,8 @@ final class ScreenTests: XCTestCase {
     func testScreens() {
         shoot("home-connected", ["-KestrelSample", "connected"])
         shoot("home-off", ["-KestrelSample", "off"])
+        shoot("home-not-reaching", ["-KestrelSample", "notReaching"])
+        shoot("home-paused", ["-KestrelSample", "paused"])
         shoot("welcome", ["-KestrelSample", "welcome"])
         shoot("settings", ["-KestrelSample", "connected", "-KestrelShowSettings"])
         shoot("just-blocked", ["-KestrelSample", "connected", "-KestrelShowBlocked"])

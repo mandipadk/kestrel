@@ -53,8 +53,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     func applicationDidFinishLaunching(_ notification: Notification) {
         if CommandLine.arguments.contains("--check-extension") { return checkExtensionAndExit() }
         if CommandLine.arguments.contains("--remove-old-client") { return removeOldClientAndExit() }
-        // starts Sparkle's daily check
-        _ = Updates.shared
+        // starts Sparkle's daily check; before an update relaunches the app,
+        // note whether the tunnel was up so the new build can bring it back
+        Updates.shared.willRelaunch = { [model] in model.rememberStateForRelaunch() }
     }
 
     /// CI: asks sysextd to install the tunnel, as a first launch does, and
@@ -116,8 +117,13 @@ struct MenuBarLabel: View {
                 if model.device == nil && !model.settingsUnreadable {
                     SetupView.open(openWindow)
                 } else {
-                    // keep the tunnel extension installed and current
+                    // keep the tunnel extension installed and current; after
+                    // an update, the new extension replaces the running
+                    // tunnel's, which drops it. Only then is it brought back:
+                    // a tunnel turned off at any other launch stays off.
+                    let wasUp = model.takeUpBeforeRelaunch()
                     await TunnelExtension.shared.activate()
+                    await model.reconnectAfterExtensionUpdate(wasUp: wasUp)
                 }
             }
             .onChange(of: app.setupRequests) { _, _ in SetupView.open(openWindow) }

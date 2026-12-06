@@ -1,16 +1,58 @@
 import Foundation
+import Network
 import NetworkExtension
 import os
 
 /// Runs the Kestrel (Geph5) engine inside the packet tunnel, on iPhone and
 /// Mac: packets from the system go into the engine's IP stack, and its
 /// replies come back out.
+///
+/// The tunnel only counts as up while the engine has a session with an exit:
+/// it says Connecting until the first one (up to `firstSessionWait`), and
+/// `reasserting` whenever it has none, so the system and the app never show
+/// Connected while nothing gets through. After sleep and on every network
+/// change it looks the disguised addresses up again on the new network and
+/// tells the engine to dial again at once.
 final class PacketTunnelProvider: NEPacketTunnelProvider {
     private let log = Logger(subsystem: "dev.mandip.kestrel", category: "tunnel")
-    private var running = false
+    /// Read by the packet threads, the health queue and the provider's own.
+    private let runningLock = OSAllocatedUnfairLock(initialState: false)
+    private var running: Bool {
+        get { runningLock.withLock { $0 } }
+        set { runningLock.withLock { $0 = newValue } }
+    }
+
+    /// start_client keeps the first config it gets for the life of the
+    /// process, so a start that reaches a process whose engine already ran
+    /// (the moment between a stop and the process leaving) can't apply new
+    /// settings: it fails and leaves, and the next start gets a fresh process.
+    private static var engineStarted = false
+    static let firstSessionWait: TimeInterval = 10
+    /// No session for this long: the tunnel says it is reasserting.
+    static let reassertAfter: TimeInterval = 4
+
+    /// Health checks, network changes and engine calls, one at a time.
+    private let queue = DispatchQueue(label: "dev.mandip.kestrel.tunnel.health")
+    private var health = EngineHealth(state: "unknown")
+    private var downSince: Date?
+    private var healthTimer: DispatchSourceTimer?
+    private var pathMonitor: NWPathMonitor?
+    private var lastPathKey: String?
+    private var pendingChange: DispatchWorkItem?
+    /// The Wi-Fi or cellular interface, for lookups outside the tunnel.
+    private var physicalInterface: UInt32 = 0
+    /// The exits as the engine got them (for looking their disguised addresses up again).
+    private var exits: [[String: Any]] = []
+    private var lastReset: (at: Date, reason: String, accepted: Bool)?
 
     override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
         log.info("startTunnel")
+        if Self.engineStarted {
+            log.info("engine already ran in this process; leaving so the next start is fresh")
+            completionHandler(fail("Kestrel is restarting its tunnel to apply new settings.", code: 2))
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.3) { exit(0) }
+            return
+        }
         guard let proto = protocolConfiguration as? NETunnelProviderProtocol,
               let saved = proto.providerConfiguration?["config"] as? String else {
             completionHandler(fail("This device has no Kestrel key yet. Open Kestrel and add it."))
@@ -52,17 +94,43 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 completionHandler(self.fail(error.localizedDescription))
                 return
             }
+            Self.engineStarted = true
             self.running = true
+            self.exits = Self.exits(inConfig: config)
             self.readFromSystem()
             self.startWritingToSystem()
-            self.log.info("tunnel up")
-            completionHandler(nil)
+            self.watchNetwork()
+            // Connected only once an exit answers: wait for the first
+            // session, then report up either way and keep watching.
+            self.queue.async {
+                let deadline = Date().addingTimeInterval(Self.firstSessionWait)
+                var health = Engine.health()
+                while !health.connected, Date() < deadline, self.running {
+                    Thread.sleep(forTimeInterval: 0.25)
+                    health = Engine.health()
+                }
+                guard self.running else {
+                    // stopped while it waited: the start is over
+                    completionHandler(self.fail("The tunnel was stopped before an exit answered."))
+                    return
+                }
+                self.health = health
+                self.downSince = health.connected ? nil : Date().addingTimeInterval(-Self.firstSessionWait)
+                self.log.info("tunnel up; engine \(health.state, privacy: .public)")
+                completionHandler(nil)
+                if !health.connected { self.reasserting = true }
+                self.startHealthChecks()
+            }
         }
     }
 
     override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
         log.info("stopTunnel reason=\(reason.rawValue, privacy: .public)")
         running = false
+        healthTimer?.cancel()
+        healthTimer = nil
+        pathMonitor?.cancel()
+        pathMonitor = nil
         completionHandler()
         // The engine lives for the life of the process; leave so the next
         // start gets a fresh one.
@@ -71,10 +139,25 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     /// The app asks the tunnel things it can't see itself:
     ///   "report"              the engine's state and recent log lines
+    ///   "health"              whether an exit answers, why not, and since when
+    ///   "reset"               dial again now (Try Again); answers whether the
+    ///                         engine could (an older engine can't)
     ///   "exit:<request>"      the exit's answer about this device (status,
     ///                         shield-pause, shield-resume), via the tunnel
     override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
         let message = String(decoding: messageData, as: UTF8.self)
+        if message == "health" || message == "reset" {
+            queue.async {
+                var reply = self.healthReply()
+                if message == "reset" {
+                    self.networkChanged("retry")
+                    reply = self.healthReply()
+                    reply["reset_accepted"] = self.lastReset?.accepted ?? false
+                }
+                completionHandler?(try? JSONSerialization.data(withJSONObject: reply))
+            }
+            return
+        }
         // Engine calls block; keep them off the provider's queue.
         DispatchQueue.global(qos: .userInitiated).async {
             let reply: [String: Any]
@@ -84,10 +167,119 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 case .failure(let err): reply = ["error": err.message]
                 }
             } else {
-                reply = ["state": Engine.connectionState(), "logs": Engine.recentLogs(30)]
+                var r: [String: Any] = ["state": Engine.connectionState(), "logs": Engine.recentLogs(30)]
+                self.queue.sync {
+                    if let reset = self.lastReset {
+                        r["last_reset"] = "\(reset.reason) at \(reset.at.formatted(date: .omitted, time: .standard)), "
+                            + (reset.accepted ? "engine dialled again" : "engine has no reset hook yet")
+                    }
+                }
+                reply = r
             }
             completionHandler?(try? JSONSerialization.data(withJSONObject: reply))
         }
+    }
+
+    override func sleep(completionHandler: @escaping () -> Void) {
+        log.info("sleep")
+        completionHandler()
+    }
+
+    /// Sessions opened before the sleep are most likely dead: dial again now
+    /// rather than wait for them to time out.
+    override func wake() {
+        log.info("wake")
+        queue.async { self.networkChanged("wake") }
+    }
+
+    // MARK: - Health
+
+    private func startHealthChecks() {
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + 2, repeating: 2, leeway: .milliseconds(500))
+        timer.setEventHandler { [weak self] in self?.checkHealth() }
+        healthTimer = timer
+        timer.resume()
+    }
+
+    /// On `queue`.
+    private func checkHealth() {
+        guard running else { return }
+        let now = Engine.health()
+        if now.connected {
+            if downSince != nil { log.info("an exit answers again") }
+            downSince = nil
+            if reasserting { reasserting = false }
+        } else {
+            if downSince == nil {
+                downSince = Date()
+                log.info("no session with an exit (\(now.reason ?? "no reason given", privacy: .public))")
+            }
+            if !reasserting, let since = downSince, Date().timeIntervalSince(since) >= Self.reassertAfter {
+                reasserting = true
+            }
+        }
+        health = now
+    }
+
+    /// On `queue`.
+    private func healthReply() -> [String: Any] {
+        var reply: [String: Any] = ["state": health.state]
+        if let reason = health.reason { reply["reason"] = reason }
+        if let downSince { reply["down_since"] = downSince.timeIntervalSince1970 }
+        if let reset = lastReset, reset.reason != "retry" {
+            reply["reset_at"] = reset.at.timeIntervalSince1970
+            reply["reset_accepted"] = reset.accepted
+        }
+        return reply
+    }
+
+    // MARK: - Network changes
+
+    /// Follows the default path (the Wi-Fi or cellular network under the
+    /// tunnel). A new network, or the network coming back, is a reset.
+    private func watchNetwork() {
+        let monitor = NWPathMonitor(prohibitedInterfaceTypes: [.other])
+        monitor.pathUpdateHandler = { [weak self] path in self?.defaultPathChanged(path) }
+        monitor.start(queue: queue)
+        pathMonitor = monitor
+    }
+
+    /// On `queue`.
+    private func defaultPathChanged(_ path: Network.NWPath) {
+        let interface = path.availableInterfaces.first
+        physicalInterface = interface.map { UInt32($0.index) } ?? 0
+        let key = path.status == .satisfied
+            ? "\(interface?.name ?? "?") " + path.gateways.map { "\($0)" }.joined(separator: ",")
+            : "unsatisfied"
+        let previous = lastPathKey
+        lastPathKey = key
+        // the first answer is the network the tunnel started on
+        guard let previous, previous != key, path.status == .satisfied else { return }
+        log.info("network changed: \(previous, privacy: .public) -> \(key, privacy: .public)")
+        // a change comes in bursts (interface, then gateway): act once it settles
+        pendingChange?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.networkChanged("network change") }
+        pendingChange = work
+        queue.asyncAfter(deadline: .now() + 1, execute: work)
+    }
+
+    /// Looks the disguised addresses up again on the network now under the
+    /// tunnel and tells the engine to dial again. On `queue`.
+    private func networkChanged(_ reason: String) {
+        guard running else { return }
+        let interface = physicalInterface
+        let addrs = Engine.disguiseAddresses(exits: exits) { ScopedLookup.resolveAll($0, interface: interface) }
+        let accepted = Engine.networkChanged(reason: reason, disguiseAddrs: addrs)
+        lastReset = (Date(), reason, accepted)
+        log.info("\(reason, privacy: .public): disguised addresses for \(addrs.count) exits; engine reset \(accepted ? "done" : "not supported", privacy: .public)")
+        checkHealth()
+    }
+
+    /// The exit list in a prepared engine config.
+    static func exits(inConfig config: String) -> [[String: Any]] {
+        let cfg = (try? JSONSerialization.jsonObject(with: Data(config.utf8))) as? [String: Any]
+        return (cfg?["kestrel_device"] as? [String: Any])?["exits"] as? [[String: Any]] ?? []
     }
 
     private func readFromSystem() {
@@ -119,8 +311,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         thread.start()
     }
 
-    private func fail(_ message: String) -> NSError {
+    private func fail(_ message: String, code: Int = 1) -> NSError {
         log.error("\(message, privacy: .public)")
-        return NSError(domain: "dev.mandip.kestrel", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
+        return NSError(domain: "dev.mandip.kestrel", code: code, userInfo: [NSLocalizedDescriptionKey: message])
     }
 }

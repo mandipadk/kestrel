@@ -18,6 +18,31 @@ extension TunnelModel {
     }
 }
 
+extension TunnelModel {
+    /// After launch: an updated app replaces the tunnel's extension, which
+    /// takes a running connection down. If it was up before (or just before
+    /// an update relaunched the app), bring it back.
+    func reconnectAfterExtensionUpdate(wasUp: Bool) async {
+        guard wasUp, TunnelExtension.shared.state == .ready else { return }
+        // macOS stops the old extension some time after it reports the new
+        // one in place: watch for half a minute and act on the first drop
+        let watching = Date()
+        var off = 0
+        for _ in 0..<60 {
+            // turned off on purpose meanwhile: leave it off
+            if let stopped = ownerStoppedAt, stopped >= watching { return }
+            off = tunnelActive ? 0 : off + 1
+            // off for a second, not just between two states
+            if off >= 2 {
+                NSLog("Kestrel: the tunnel went off when its extension was updated; connecting again")
+                await ensureUp()
+                return
+            }
+            try? await Task.sleep(nanoseconds: 500_000_000)
+        }
+    }
+}
+
 /// Kestrel for Mac ships outside the App Store, so its tunnel is a system
 /// extension: macOS installs it from the app (which must be in
 /// /Applications) and the owner allows it once in System Settings.
@@ -28,6 +53,9 @@ final class TunnelExtension: NSObject, ObservableObject, OSSystemExtensionReques
 
     enum State: Equatable {
         case unknown, activating, needsApproval, ready, notInApplications
+        /// macOS takes the new extension at the next restart; the one
+        /// running keeps working until then
+        case needsRestart
         case failed(String)
     }
 
@@ -37,7 +65,7 @@ final class TunnelExtension: NSObject, ObservableObject, OSSystemExtensionReques
     /// Installs or updates the extension; returns once macOS has answered
     /// (or is waiting for the owner's approval).
     func activate() async {
-        if state == .ready { return }
+        if state == .ready || state == .needsRestart { return }
         guard Bundle.main.bundleURL.path.hasPrefix("/Applications/") else {
             state = .notInApplications
             return
@@ -69,7 +97,7 @@ final class TunnelExtension: NSObject, ObservableObject, OSSystemExtensionReques
     }
 
     nonisolated func request(_ request: OSSystemExtensionRequest, didFinishWithResult result: OSSystemExtensionRequest.Result) {
-        Task { @MainActor in self.finish(.ready) }
+        Task { @MainActor in self.finish(result == .willCompleteAfterReboot ? .needsRestart : .ready) }
     }
 
     nonisolated func request(_ request: OSSystemExtensionRequest, didFailWithError error: Error) {
@@ -99,6 +127,10 @@ struct ExtensionNotice: View {
         case .notInApplications:
             Notice(symbol: "folder", title: "Move Kestrel to Applications",
                    detail: "macOS only installs its network extension from there. Drag Kestrel into Applications and open it again.",
+                   inset: compact ? 10 : 0)
+        case .needsRestart:
+            Notice(symbol: "arrow.clockwise", title: "Restart your Mac to finish updating",
+                   detail: "macOS puts Kestrel's new network extension in place at the next restart. Until then the current one keeps working.",
                    inset: compact ? 10 : 0)
         case .failed(let message):
             Notice(symbol: "exclamationmark.triangle", title: "The network extension didn't install",

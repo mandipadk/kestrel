@@ -1,8 +1,9 @@
+import BackgroundTasks
 import SwiftUI
 
 @main
 struct KestrelApp: App {
-    @StateObject private var model = TunnelModel()
+    @StateObject private var model = TunnelModel.shared
     @Environment(\.scenePhase) private var phase
 
     var body: some Scene {
@@ -14,7 +15,7 @@ struct KestrelApp: App {
                     if let sample = TunnelModel.launchSample {
                         model.applySample(sample)
                     } else {
-                        await model.load()
+                        await model.loadIfNeeded()
                     }
                 }
                 // a kestrel1: link opened from the Kestrel page sets this iPhone up
@@ -27,9 +28,42 @@ struct KestrelApp: App {
                     Task { await model.setUp(key, raw: code) }
                 }
                 .onChange(of: phase) { phase in
-                    if phase == .active { Task { await model.refreshReport() } }
+                    if phase == .active {
+                        model.appBecameActive()
+                        Task { await model.refreshReport() }
+                    }
+                }
+                // a timed pause of Connect automatically ends even if the
+                // app isn't open then: iOS wakes it in the background
+                .onChange(of: model.pausedUntil) { until in
+                    KestrelApp.scheduleResume(at: until)
                 }
         }
+        .backgroundTask(.appRefresh(KestrelApp.resumeTask)) {
+            await KestrelApp.resumeInBackground()
+        }
+    }
+
+    static let resumeTask = "dev.mandip.kestrel.resume-automatic"
+
+    static func scheduleResume(at until: Date?) {
+        BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: resumeTask)
+        guard let until, until != OnDemand.untilConnect else { return }
+        let request = BGAppRefreshTaskRequest(identifier: resumeTask)
+        request.earliestBeginDate = until
+        do {
+            try BGTaskScheduler.shared.submit(request)
+        } catch {
+            NSLog("Kestrel: couldn't arrange the end of the pause: \(error.localizedDescription)")
+        }
+    }
+
+    /// iOS woke the app after a pause's end: Connect automatically comes back.
+    @MainActor
+    static func resumeInBackground() async {
+        let model = TunnelModel.shared
+        await model.loadIfNeeded()
+        await model.resumeIfPauseOver()
     }
 }
 

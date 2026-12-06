@@ -70,6 +70,7 @@ struct HomeView: View {
     @EnvironmentObject var model: TunnelModel
     @State private var showSettings = ProcessInfo.processInfo.arguments.contains("-KestrelShowSettings")
     @State private var showBlocked = ProcessInfo.processInfo.arguments.contains("-KestrelShowBlocked")
+    @State private var scanning = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -101,14 +102,26 @@ struct HomeView: View {
                         .foregroundStyle(Ink.muted)
                         .padding(.top, 8)
 
+                    if model.notReachingExit {
+                        HomeCard(title: "Kestrel keeps trying", detail: model.troubleReason, actions: troubleActions)
+                            .padding(.top, 24)
+                            .transition(.opacity)
+                    }
+                    if model.autoPaused, let until = model.pausedUntil {
+                        HomeCard(title: "Automatic is paused", detail: OnDemand.pauseDetail(until: until),
+                                 actions: pauseActions(until))
+                            .padding(.top, 24)
+                            .transition(.opacity)
+                    }
+
                     VStack(spacing: 0) {
-                        FactRow(label: "Seen as", value: model.publicIP ?? (model.isOn ? "checking…" : "your own address"), mono: model.publicIP != nil)
+                        FactRow(label: "Seen as", value: model.publicIP ?? (model.isOn ? "checking…" : model.isBusy ? "nothing gets through yet" : "your own address"), mono: model.publicIP != nil)
                         FactRow(label: "Exit", value: model.exitDescription, mono: false)
                         FactRow(label: "Link", value: model.linkDescription, mono: false)
                     }
                     .padding(.top, 32)
 
-                    ShieldPanel(shield: model.report?.shield, connected: model.isOn) { paused in
+                    ShieldPanel(shield: model.report?.shield, connected: model.isOn, waiting: model.isBusy) { paused in
                         Task { await model.setShieldPaused(paused) }
                     }
                     .padding(.top, 24)
@@ -140,7 +153,17 @@ struct HomeView: View {
             .refreshable { await model.refreshReport() }
 
             if let err = model.error {
-                Text(err).font(.geist(14)).foregroundStyle(Ink.danger).padding(.bottom, 16)
+                HStack(alignment: .firstTextBaseline, spacing: 12) {
+                    Text(err).font(.geist(14)).foregroundStyle(Ink.danger)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if let action = model.errorAction {
+                        Spacer(minLength: 0)
+                        Button(action.phoneTitle) { fix(action) }
+                            .font(.geist(15, .medium)).foregroundStyle(Ink.accent)
+                            .frame(minHeight: 44)
+                    }
+                }
+                .padding(.bottom, 12)
             }
             PrimaryButton(title: model.isOn || model.isBusy ? "Disconnect" : "Connect",
                           systemImage: model.isOn || model.isBusy ? "stop.fill" : "power",
@@ -153,6 +176,104 @@ struct HomeView: View {
         .padding(.bottom, 16)
         .sheet(isPresented: $showSettings) { SettingsSheet().presentationDetents([.large]) }
         .sheet(isPresented: $showBlocked) { JustBlockedSheet().presentationDetents([.medium, .large]) }
+        .sheet(isPresented: $scanning) {
+            ScannerSheet { code in
+                scanning = false
+                guard let key = DeviceKey.parse(code) else {
+                    model.error = DeviceKey.decode(code).failureMessage
+                    model.errorAction = nil
+                    return
+                }
+                Task { await model.setUp(key, raw: code) }
+            }
+        }
+        .animation(.easeOut(duration: 0.2), value: model.notReachingExit)
+        .animation(.easeOut(duration: 0.2), value: model.autoPaused)
+    }
+
+    private func fix(_ action: FixAction) {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        switch action {
+        case .scanNewCode: scanning = true
+        case .tryAgain, .allowExtension, .restore: Task { await model.fix(action) }
+        }
+    }
+
+    private var troubleActions: [HomeCard.Action] {
+        var list = [HomeCard.Action("Try again") { Task { await model.retryExit() } },
+                    HomeCard.Action("Disconnect") { Task { await model.disconnect() } }]
+        if model.exitChoice != nil, model.exits.count > 1 {
+            list.append(HomeCard.Action("Use automatic exit") { Task { await model.setExitChoice(nil) } })
+        }
+        list.append(HomeCard.Action("Scan new code") { scanning = true })
+        return list
+    }
+
+    private func pauseActions(_ until: Date) -> [HomeCard.Action] {
+        var list = [HomeCard.Action("Resume now") { Task { await model.resumeAutomatic() } }]
+        if until == OnDemand.untilConnect {
+            list.append(HomeCard.Action("Resume in 15 min") { Task { await model.pause(for: 15 * 60) } })
+            list.append(HomeCard.Action("Resume in 1 hour") { Task { await model.pause(for: 60 * 60) } })
+        }
+        return list
+    }
+}
+
+/// Something to act on under the status: a title, why, and text buttons in
+/// the accent, two to a row, set off by a hairline like the rows below.
+struct HomeCard: View {
+    struct Action: Identifiable {
+        let title: String
+        let run: () -> Void
+        var id: String { title }
+        init(_ title: String, run: @escaping () -> Void) {
+            self.title = title
+            self.run = run
+        }
+    }
+
+    let title: String
+    let detail: String
+    let actions: [Action]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.geist(16, .medium))
+            Text(detail).font(.geist(14)).foregroundStyle(Ink.muted)
+                .fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(Array(stride(from: 0, to: actions.count, by: 2)), id: \.self) { i in
+                    HStack(spacing: 24) {
+                        ForEach(actions[i..<min(i + 2, actions.count)]) { action in
+                            Button {
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                action.run()
+                            } label: {
+                                Text(action.title).font(.geist(15, .medium)).foregroundStyle(Ink.accent)
+                                    .frame(minHeight: 44)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+            .padding(.top, 4)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.top, 16)
+        .overlay(alignment: .top) { Rectangle().fill(Ink.line).frame(height: 1) }
+    }
+}
+
+extension FixAction {
+    /// The iPhone app's sentence-case button titles.
+    var phoneTitle: String {
+        switch self {
+        case .tryAgain: return "Try again"
+        case .scanNewCode: return "Scan new code"
+        case .allowExtension: return "Try again"
+        case .restore: return "Restore"
+        }
     }
 }
 
@@ -270,7 +391,9 @@ struct SettingsSheet: View {
                 Toggle(isOn: Binding(get: { model.onDemand }, set: { v in Task { await model.setOnDemand(v) } })) {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("Connect automatically").font(.geist(16, .medium))
-                        Text("Kestrel comes on by itself on any network, except Wi-Fi you trust.").font(.geist(14)).foregroundStyle(Ink.muted)
+                        Text(model.autoPaused ? OnDemand.pauseShort(until: model.pausedUntil ?? OnDemand.untilConnect)
+                                              : "Kestrel comes on by itself on any network, except Wi-Fi you trust.")
+                            .font(.geist(14)).foregroundStyle(Ink.muted)
                     }
                 }
                 .tint(Ink.accent)
@@ -323,7 +446,7 @@ struct SettingsSheet: View {
                     .foregroundStyle(Ink.danger)
                     .frame(minHeight: 52)
                 }
-                Text("To shut this iPhone out completely, revoke it on the Kestrel page too.")
+                Text("Also removes its copy in the Keychain. To shut this iPhone out completely, revoke it on the Kestrel page too.")
                     .font(.geist(14)).foregroundStyle(Ink.muted)
             }
             .padding(24)

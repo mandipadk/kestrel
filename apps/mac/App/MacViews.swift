@@ -20,14 +20,27 @@ struct MenuBarPanel: View {
             if model.device != nil && model.isOn {
                 connected
             }
+            if model.notReachingExit {
+                NotReachingNotice { SetupView.open(openWindow) }
+            }
             if let err = model.error {
-                Text(err)
-                    .font(.system(size: 12))
-                    .foregroundStyle(.red)
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 14)
-                    .padding(.bottom, 8)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(err)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.red)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if let action = model.errorAction {
+                        Button(action.title) { fix(action) }.controlSize(.small)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.bottom, 8)
+            }
+            if model.autoPaused, let until = model.pausedUntil {
+                Notice(symbol: "pause.circle", title: "Automatic is paused",
+                       detail: OnDemand.pauseDetail(until: until),
+                       actions: pauseActions(until))
             }
             ExtensionNotice(compact: true)
             OldClientNotice()
@@ -86,12 +99,30 @@ struct MenuBarPanel: View {
         .padding(.bottom, 10)
     }
 
+    private func fix(_ action: FixAction) {
+        switch action {
+        case .scanNewCode: SetupView.open(openWindow)
+        case .allowExtension: TunnelExtension.openSettings()
+        case .tryAgain, .restore: Task { await model.fix(action) }
+        }
+    }
+
+    private func pauseActions(_ until: Date) -> [NoticeAction] {
+        var actions = [NoticeAction("Resume Now") { Task { await model.resumeAutomatic() } }]
+        if until == OnDemand.untilConnect {
+            actions.append(NoticeAction("Resume in 15 Min") { Task { await model.pause(for: 15 * 60) } })
+            actions.append(NoticeAction("Resume in 1 Hour") { Task { await model.pause(for: 60 * 60) } })
+        }
+        return actions
+    }
+
     private var dotColor: Color {
         model.isOn ? Ink.accent : model.isBusy ? Ink.accent.opacity(0.5) : Color.secondary.opacity(0.5)
     }
 
     private var summary: String {
         if model.device == nil { return "Not set up on this Mac yet" }
+        if model.notReachingExit { return "Not reaching any exit" }
         if model.isOn { return "Connected through \(model.exitName)" }
         if model.isBusy { return "\(model.statusWord)…" }
         return "Off. Traffic goes the usual way"
@@ -297,6 +328,28 @@ struct PanelRowStyle: ButtonStyle {
     }
 }
 
+/// The tunnel is up but no exit answers: why, and what to do about it.
+struct NotReachingNotice: View {
+    @EnvironmentObject var model: TunnelModel
+    /// opens the setup window for a new code
+    let scanNewCode: () -> Void
+
+    var body: some View {
+        Notice(symbol: "exclamationmark.triangle", title: "Kestrel keeps trying",
+               detail: model.troubleReason, actions: actions)
+    }
+
+    private var actions: [NoticeAction] {
+        var list = [NoticeAction("Try Again") { Task { await model.retryExit() } },
+                    NoticeAction("Disconnect") { Task { await model.disconnect() } }]
+        if model.exitChoice != nil, model.exits.count > 1 {
+            list.append(NoticeAction("Use Automatic Exit") { Task { await model.setExitChoice(nil) } })
+        }
+        list.append(NoticeAction("New Setup Code…", action: scanNewCode))
+        return list
+    }
+}
+
 /// Offers to remove the command-line client from before this app, while it
 /// is still on this Mac.
 struct OldClientNotice: View {
@@ -316,6 +369,18 @@ struct OldClientNotice: View {
     }
 }
 
+/// One of a notice's buttons.
+struct NoticeAction: Identifiable {
+    let title: String
+    let action: () -> Void
+    var id: String { title }
+
+    init(_ title: String, action: @escaping () -> Void) {
+        self.title = title
+        self.action = action
+    }
+}
+
 /// Something the owner has to do, shown inline.
 struct Notice: View {
     let symbol: String
@@ -323,6 +388,8 @@ struct Notice: View {
     let detail: String
     var button: String?
     var action: (() -> Void)?
+    /// more than one button: two to a row
+    var actions: [NoticeAction] = []
     /// the panel insets notices from its edges; windows align them with their content
     var inset: CGFloat = 10
 
@@ -340,6 +407,18 @@ struct Notice: View {
                     .textSelection(.enabled)
                 if let button, let action {
                     Button(button, action: action).controlSize(.small).padding(.top, 4)
+                }
+                if !actions.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(Array(stride(from: 0, to: actions.count, by: 2)), id: \.self) { i in
+                            HStack(spacing: 6) {
+                                ForEach(actions[i..<min(i + 2, actions.count)]) { item in
+                                    Button(item.title, action: item.action).controlSize(.small)
+                                }
+                            }
+                        }
+                    }
+                    .padding(.top, 4)
                 }
             }
             Spacer(minLength: 0)
@@ -370,8 +449,11 @@ struct SetupView: View {
         HStack(alignment: .top, spacing: 16) {
             KestrelMark().frame(width: 64, height: 64)
             VStack(alignment: .leading, spacing: 0) {
-                Text("Add this Mac to Kestrel").font(.system(size: 13, weight: .semibold))
-                Text("On the Kestrel page, add a Mac and choose Open in Kestrel. Or copy its setup code and paste it here.")
+                Text(model.device == nil ? "Add this Mac to Kestrel" : "Use a new setup code")
+                    .font(.system(size: 13, weight: .semibold))
+                Text(model.device == nil
+                     ? "On the Kestrel page, add a Mac and choose Open in Kestrel. Or copy its setup code and paste it here."
+                     : "On the Kestrel page, make a new code for this Mac and choose Open in Kestrel, or paste it here. Kestrel reconnects with it.")
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.top, 4)
@@ -393,7 +475,7 @@ struct SetupView: View {
                     Button("Open Kestrel Page") { NSWorkspace.shared.open(kestrelPage) }
                     Spacer()
                     Button("Paste") { code = NSPasteboard.general.string(forType: .string) ?? code }
-                    Button("Add This Mac", action: add)
+                    Button(model.device == nil ? "Add This Mac" : "Use This Code", action: add)
                         .keyboardShortcut(.defaultAction)
                         .disabled(code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
@@ -403,8 +485,9 @@ struct SetupView: View {
         .font(.system(size: 13))
         .padding(20)
         .frame(width: 460)
-        .onChange(of: model.device?.name) { _, name in
-            if name != nil { dismissWindow(id: Self.windowID) }
+        .onChange(of: model.setupsSaved) { _, _ in
+            code = ""
+            dismissWindow(id: Self.windowID)
         }
     }
 
@@ -440,7 +523,8 @@ struct GeneralSettings: View {
             Section {
                 Toggle(isOn: Binding(get: { model.onDemand }, set: { v in Task { await model.setOnDemand(v) } })) {
                     Text("Connect automatically")
-                    Text("On every network except Wi-Fi you trust.")
+                    Text(model.autoPaused ? OnDemand.pauseShort(until: model.pausedUntil ?? OnDemand.untilConnect)
+                                          : "On every network except Wi-Fi you trust.")
                 }
                 .disabled(model.device == nil)
                 Toggle(isOn: Binding(get: { openAtLogin }, set: { on in
@@ -636,7 +720,7 @@ struct ThisMacSettings: View {
                         .disabled(model.device == nil)
                 } label: {
                     Text("Remove the key from this Mac")
-                    Text("To shut this Mac out completely, revoke it on the Kestrel page too.")
+                    Text("Also removes its copy in the Keychain. To shut this Mac out completely, revoke it on the Kestrel page too.")
                 }
             }
         }
@@ -654,6 +738,7 @@ struct ThisMacSettings: View {
     private var extensionState: String {
         switch ext.state {
         case .ready: return "Allowed"
+        case .needsRestart: return "Updated after the next restart"
         case .needsApproval: return "Waiting for you in System Settings"
         case .activating: return "Installing…"
         case .notInApplications: return "Move Kestrel to Applications"
