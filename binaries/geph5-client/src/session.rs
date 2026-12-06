@@ -661,6 +661,35 @@ impl SessionPool {
     }
 }
 
+/// Starts over now: wakes the session manager out of any retry backoff (and
+/// forgets the failures behind it), and closes every session so the next
+/// ones are dialled on the network as it is now.
+struct Reconnect {
+    epoch: AtomicU64,
+    notify: async_event::Event,
+}
+
+static RECONNECT: CtxField<Reconnect> = |_| Reconnect {
+    epoch: AtomicU64::new(0),
+    notify: async_event::Event::new(),
+};
+
+/// For the apps on wake or a network change (`kestrel_network_changed`):
+/// closes every session, drops the retry backoff and early-death penalties,
+/// and (Kestrel) rechecks which exit is fastest. Returns the sessions closed.
+pub(crate) fn reconnect(ctx: &AnyCtx<Config>, reason: &str) -> usize {
+    let closed = ctx
+        .get(SESSION_POOL)
+        .kill_where(|_| true, "reconnecting");
+    ctx.get(EARLY_DEATHS).clear();
+    let r = ctx.get(RECONNECT);
+    r.epoch.fetch_add(1, Ordering::SeqCst);
+    r.notify.notify_all();
+    crate::kestrel_exits::rerace_soon(ctx);
+    tracing::info!(reason, closed, "reconnecting now");
+    closed
+}
+
 /// Kestrel: the exit in use changed; sessions on the old one close.
 pub(crate) fn exit_switched(ctx: &AnyCtx<Config>) {
     ctx.get(SESSION_POOL).close_off_exit();
@@ -994,6 +1023,11 @@ pub async fn run_session(ctx: AnyCtx<Config>) -> Infallible {
     });
 
     let _bw_coordinator = geph5_rt::spawn(run_bw_accounting_coordinator(ctx.clone()));
+    // Kestrel: every ~10 minutes (and on a network change), move back to the
+    // faster exit if it is clearly faster
+    let _rerace = geph5_rt::spawn(crate::kestrel_exits::rerace_loop(ctx.clone()));
+    let reconnect = ctx.get(RECONNECT);
+    let mut seen_reconnect = reconnect.epoch.load(Ordering::SeqCst);
 
     let pool = ctx.get(SESSION_POOL);
     let mut session_tasks = tokio::task::JoinSet::new();
@@ -1007,6 +1041,12 @@ pub async fn run_session(ctx: AnyCtx<Config>) -> Infallible {
 
     loop {
         while session_tasks.try_join_next().is_some() {}
+
+        let reconnect_epoch = reconnect.epoch.load(Ordering::SeqCst);
+        if reconnect_epoch != seen_reconnect {
+            seen_reconnect = reconnect_epoch;
+            consecutive_failures = 0.0;
+        }
 
         let now = Instant::now();
         let seen_state = pool.state_version();
@@ -1038,7 +1078,13 @@ pub async fn run_session(ctx: AnyCtx<Config>) -> Infallible {
                         err = %format_args!("{err:#}"),
                         "bootstrap session failed"
                     );
-                    tokio::time::sleep(wait).await;
+                    let woken = reconnect.notify.wait_until(|| {
+                        (reconnect.epoch.load(Ordering::SeqCst) != seen_reconnect).then_some(())
+                    });
+                    tokio::select! {
+                        _ = tokio::time::sleep(wait) => {}
+                        _ = woken => {}
+                    }
                 }
             }
             continue;
@@ -1720,6 +1766,11 @@ pub(crate) async fn client_auth(
                 .context("exit hello failed validation")?;
             match exit_hello.inner {
                 ExitHelloInner::Reject(reason) => {
+                    // Kestrel: an exit that knows this device says why (the
+                    // answer is signed and checked above, so it is the exit's)
+                    if let Some(refusal) = geph5_misc_rpc::kestrel::Refusal::from_reject(&reason) {
+                        return Err(anyhow::Error::new(refusal));
+                    }
                     anyhow::bail!("exit rejected our authentication attempt: {reason}")
                 }
                 ExitHelloInner::SharedSecretResponse(_) => {
@@ -2063,6 +2114,21 @@ mod tests {
         assert!(started.elapsed() >= OPEN_TIMEOUT_PROBE.mul_f64(0.9));
         assert!(!s1.mux.is_alive());
         assert_eq!(pool.snapshot().total_count, 0);
+    }
+
+    #[tokio::test]
+    async fn reconnect_closes_sessions_and_forgets_the_backoff() {
+        let ctx = test_ctx();
+        let pool = ctx.get(SESSION_POOL);
+        let (s1, _p1) = dummy_session(1, [5; 32], Instant::now());
+        let (s2, _p2) = dummy_session(2, [5; 32], Instant::now());
+        pool.insert(s1.clone());
+        pool.insert(s2.clone());
+        let before = ctx.get(RECONNECT).epoch.load(Ordering::SeqCst);
+        assert_eq!(reconnect(&ctx, "test"), 2);
+        assert!(!s1.mux.is_alive() && !s2.mux.is_alive());
+        assert_eq!(ctx.get(RECONNECT).epoch.load(Ordering::SeqCst), before + 1);
+        assert!(pool.select_session(None, false).is_none());
     }
 
     #[tokio::test]

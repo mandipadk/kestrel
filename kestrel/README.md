@@ -37,6 +37,24 @@ No Geph broker, no Geph account, no paid plan.
 - **In-tunnel report.** A device can open `status.kestrel.internal` (or `shield-pause`,
   `shield-resume`) through its own tunnel to get its own Shield numbers; the engine exposes it as
   the `kestrel_exit` control method, which the apps use.
+- **Staying connected.** An idle session pings its exit every ~20 s and is dropped after three
+  unanswered pings with nothing else heard (anything the exit sends counts, and pings and pongs
+  go ahead of queued data, so a busy download never looks dead); the exit pings an idle device
+  every minute, and TCP keepalive is on at both ends. A new stream checks the exit is there
+  unless it was heard from in the last second; a stream that times out fails alone unless that
+  check fails too. An automatic device races its exits every ~10 minutes and after a network
+  change, and moves only to a clearly faster one. A known exit (same key) reported at a new
+  address is followed. Revoking a device (or replacing its key) ends its open sessions within
+  seconds. A device the exit knows but refuses (revoked key, clock too far off) gets a signed
+  answer saying why; the engine keeps it and `conn_info` shows it while connecting
+  (`{"state": "Connecting", "reason": "This device's clock is 7 minutes off (fast)",
+  "last_refusal": {"reason", "exit", "exit_time", "device_time", "message", "at"}}`).
+- **Network-change call.** The apps call the engine's `kestrel_network_changed` control method
+  on wake and on a network change, with params `[{"reason": "wake" | "path" | ...,
+  "disguise_addrs": {"<city>": ["ip:port", ...]}}]` (both fields optional): it replaces those
+  exits' looked-up disguised addresses, closes every session, drops the retry backoff, and
+  rechecks which exit is fastest a few seconds later. Answer: `{"closed_sessions": n,
+  "disguise_addrs_set": [city, ...]}`.
 - **Apps.** iPhone and Mac (SwiftUI, shared code in `apps/shared`), with Shield, the link
   state, connect-automatically except on trusted Wi-Fi, and setup by `kestrel1:` link or code.
   The iPhone app (packet-tunnel app extension) goes to TestFlight. The Mac app is a menu bar
@@ -122,7 +140,7 @@ No Geph broker, no Geph account, no paid plan.
     systemctl list-timers 'geph-*'                  # daily sync, weekly review
     /opt/kestrel/current/kestrelctl list            # devices
     /opt/kestrel/current/kestrelctl add ipad --out ipad.yaml
-    /opt/kestrel/current/kestrelctl revoke ipad     # refused from its next connection
+    /opt/kestrel/current/kestrelctl revoke ipad     # its open sessions end within seconds
     kestrel/lockdown-test.sh --live                 # prove the lockdown on the live exit
 
 Releases live in `/opt/kestrel/releases/<commit>`; `current` is what runs and `last-good`

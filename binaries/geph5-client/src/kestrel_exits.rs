@@ -12,7 +12,13 @@
 //! Exits tell a device the owner's exit list in its report. The engine takes
 //! it at once (no reconnect, no saved settings): new exits are appended, so
 //! the indexes sessions carry stay valid, and an automatic device races them
-//! once to move to whichever is faster.
+//! once to move to whichever is faster. A known exit (same key) that reports
+//! a new address is followed there.
+//!
+//! An automatic device races the exits again every ~10 minutes and after a
+//! network change, and moves only to an exit that is clearly faster, so it
+//! comes back to the nearer exit after a failover without flapping between
+//! two close ones.
 
 use std::{
     sync::{
@@ -26,7 +32,7 @@ use anyctx::AnyCtx;
 use anyhow::Context;
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use geph5_broker_protocol::ExitDescriptor;
-use geph5_misc_rpc::kestrel::KestrelExit;
+use geph5_misc_rpc::kestrel::{KestrelExit, Refusal};
 use geph5_rt::TimeoutExt;
 use sillad::{Pipe, dialer::Dialer as _};
 
@@ -50,6 +56,8 @@ pub const IDLE_PING_TIMEOUT: Duration = Duration::from_secs(10);
 /// ...and gives up after this many unanswered in a row, with nothing else
 /// heard from the exit: a dead link is noticed in about a minute.
 pub const IDLE_PING_MISSES: u32 = 3;
+/// How often an automatic device rechecks which exit is fastest.
+const RERACE_EVERY: Duration = Duration::from_secs(600);
 /// The most one attempt (dial and handshake) at one exit may take.
 const ATTEMPT: Duration = Duration::from_secs(10);
 
@@ -137,6 +145,12 @@ fn merged(current: &[KestrelExit], told: &[KestrelExit]) -> Option<Vec<KestrelEx
         e.disguise_addrs.clear();
         match next.iter_mut().find(|c| c.pubkey.eq_ignore_ascii_case(&e.pubkey)) {
             Some(known) => {
+                // the same exit (same key) at a new address: follow it. The
+                // list came through our own tunnel from one of our exits,
+                // and the key still has to answer at the new address.
+                if known.endpoint != e.endpoint {
+                    known.endpoint = e.endpoint.clone();
+                }
                 if e.disguise.is_some() && known.disguise != e.disguise {
                     // a new secret path on the same edge keeps its addresses;
                     // a different edge's name needs its own
@@ -202,36 +216,141 @@ pub fn learn(ctx: &AnyCtx<Config>, told: &serde_json::Value) {
         // sessions from before had no exit list: start over on it
         crate::session::close_sessions_without_exit(ctx);
     } else if added {
-        let ctx = ctx.clone();
-        tokio::spawn(async move {
-            if let Err(err) = reconsider(&ctx).await {
-                tracing::debug!(err = debug(err), "could not compare the exits");
-            }
-        });
+        rerace_soon(ctx);
     }
 }
 
-/// Races every exit (automatic mode) and moves to the winner if it isn't the
-/// exit in use.
+/// Replaces the looked-up disguised addresses of the exits named (by city)
+/// with `addrs` (the Apple tunnel looks them up outside its own resolver on
+/// a network change). Each must be "ip:port"; an empty list clears them.
+/// Returns the cities set; unknown cities are an error, so a typo shows.
+pub fn set_disguise_addrs(
+    ctx: &AnyCtx<Config>,
+    addrs: &std::collections::BTreeMap<String, Vec<String>>,
+) -> Result<Vec<String>, String> {
+    let mut list = exit_list(ctx);
+    let next = with_disguise_addrs(&list, addrs)?;
+    let set = addrs.keys().cloned().collect();
+    if next != list {
+        list = next;
+        tracing::info!(cities = debug(&set), "took new disguised addresses");
+        *ctx.get(LEARNT).write().unwrap() = list;
+    }
+    Ok(set)
+}
+
+fn with_disguise_addrs(
+    list: &[KestrelExit],
+    addrs: &std::collections::BTreeMap<String, Vec<String>>,
+) -> Result<Vec<KestrelExit>, String> {
+    let mut next = list.to_vec();
+    for (city, given) in addrs {
+        if let Some(bad) = given.iter().find(|a| a.parse::<std::net::SocketAddr>().is_err()) {
+            return Err(format!("not an ip:port: {bad}"));
+        }
+        let mut found = false;
+        for e in next.iter_mut().filter(|e| e.city.eq_ignore_ascii_case(city)) {
+            e.disguise_addrs = given.iter().take(16).cloned().collect();
+            found = true;
+        }
+        if !found {
+            return Err(format!("no exit in {city}"));
+        }
+    }
+    Ok(next)
+}
+
+/// When the next re-race is due early (a network change, a new exit).
+static RERACE: CtxField<async_event::Event> = |_| async_event::Event::new();
+static RERACE_ASKED: CtxField<std::sync::atomic::AtomicBool> =
+    |_| std::sync::atomic::AtomicBool::new(false);
+
+/// Asks for a re-race in a few seconds (once the new sessions are up).
+pub fn rerace_soon(ctx: &AnyCtx<Config>) {
+    ctx.get(RERACE_ASKED).store(true, Ordering::SeqCst);
+    ctx.get(RERACE).notify_all();
+}
+
+/// Kestrel: rechecks which exit is fastest every ~10 minutes, and soon after
+/// `rerace_soon`. Does nothing for other devices or a pinned exit.
+pub async fn rerace_loop(ctx: AnyCtx<Config>) {
+    if ctx.init().kestrel_device.is_none() || ctx.init().broker.is_some() {
+        return;
+    }
+    loop {
+        let wait = RERACE_EVERY.mul_f64(rand::random_range(0.9..1.1));
+        let asked = ctx
+            .get(RERACE)
+            .wait_until(|| ctx.get(RERACE_ASKED).swap(false, Ordering::SeqCst).then_some(()));
+        tokio::select! {
+            _ = tokio::time::sleep(wait) => {}
+            _ = asked => {
+                // let the network settle and the new sessions come up
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        }
+        if let Err(err) = reconsider(&ctx).await {
+            tracing::debug!(err = debug(err), "could not compare the exits");
+        }
+    }
+}
+
+/// Whether to leave the exit in use (its handshake took `current`, or it
+/// didn't answer) for one whose handshake took `best`: only when clearly
+/// faster, so two close exits don't swap back and forth.
+fn clearly_faster(current: Option<Duration>, best: Duration) -> bool {
+    match current {
+        None => true,
+        Some(current) => {
+            let margin = (current / 4).max(Duration::from_millis(30));
+            best + margin < current
+        }
+    }
+}
+
+/// Races every exit (automatic mode) and moves to the fastest if it is
+/// clearly faster than the exit in use (see `clearly_faster`).
 async fn reconsider(ctx: &AnyCtx<Config>) -> anyhow::Result<()> {
     let exits = candidates(ctx).context("no exits")?;
     if exits.len() < 2 {
         return Ok(());
     }
-    let mut racing: FuturesUnordered<_> =
-        exits.into_iter().map(|(i, e)| attempt(ctx, i, e)).collect();
-    let mut winner = None;
-    while let Some(r) = racing.next().await {
-        if let Ok((_, _, descriptor, idx)) = r {
-            winner = Some((idx, descriptor.city));
-            break;
-        }
+    let Some(now) = active(ctx) else {
+        // nothing chosen yet: the next connection races them anyway
+        return Ok(());
+    };
+    let timed: Vec<(usize, String, Option<Duration>)> = futures_util::future::join_all(
+        exits.into_iter().map(|(i, e)| async move {
+            let start = std::time::Instant::now();
+            let took = attempt(ctx, i, e.clone(), false)
+                .await
+                .ok()
+                .map(|_| start.elapsed());
+            (i, e.city, took)
+        }),
+    )
+    .await;
+    tracing::debug!(times = debug(&timed), "raced the exits");
+    let (best_idx, best_city, best) = timed
+        .iter()
+        .filter_map(|(i, city, took)| took.map(|t| (*i, city.clone(), t)))
+        .min_by_key(|(_, _, t)| *t)
+        .context("no exit answered")?;
+    let current = timed.iter().find(|(i, _, _)| *i == now).and_then(|(_, _, t)| *t);
+    if best_idx == now || !clearly_faster(current, best) {
+        return Ok(());
     }
-    let (idx, city) = winner.context("no exit answered")?;
     let slot = ctx.get(ACTIVE);
-    let now = slot.load(Ordering::SeqCst);
-    if now != NONE && now != idx && slot.compare_exchange(now, idx, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
-        tracing::info!(exit = city.as_str(), "moving to the faster exit");
+    if slot
+        .compare_exchange(now, best_idx, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+    {
+        tracing::info!(
+            exit = best_city.as_str(),
+            best_ms = best.as_millis() as u64,
+            current_ms = current.map(|c| c.as_millis() as u64),
+            "moving to the faster exit"
+        );
         crate::session::exit_switched(ctx);
     }
     Ok(())
@@ -307,20 +426,58 @@ async fn dial_link(
     Ok((pubkey, descriptor, pipe, was_disguised))
 }
 
-async fn attempt(ctx: &AnyCtx<Config>, idx: usize, exit: KestrelExit) -> anyhow::Result<Connected> {
+/// One dial and handshake with one exit. `connecting`: for a session (not a
+/// comparison), so its link is the one the device now uses.
+async fn attempt(
+    ctx: &AnyCtx<Config>,
+    idx: usize,
+    exit: KestrelExit,
+    connecting: bool,
+) -> anyhow::Result<Connected> {
     async {
         let (pubkey, descriptor, pipe, disguised) = dial_link(ctx, &exit).await?;
         // a Kestrel device has no broker: its credential is its device key
-        let authed = client_auth(ctx, bytes::Bytes::new(), pipe, pubkey)
-            .await
-            .context("could not client auth")?;
-        ctx.get(DISGUISED).store(disguised, Ordering::SeqCst);
+        let authed = match client_auth(ctx, bytes::Bytes::new(), pipe, pubkey).await {
+            Ok(authed) => authed,
+            Err(err) => {
+                if let Some(refusal) = err.downcast_ref::<Refusal>() {
+                    note_refusal(ctx, &exit.city, refusal);
+                }
+                return Err(err).context("could not client auth");
+            }
+        };
+        ctx.get(LAST_REFUSAL).lock().unwrap().take();
+        if connecting {
+            ctx.get(DISGUISED).store(disguised, Ordering::SeqCst);
+        }
         anyhow::Ok((Box::new(authed) as Box<dyn Pipe>, pubkey, descriptor, idx))
     }
     .timeout(ATTEMPT)
     .await
     .with_context(|| format!("{} did not answer in time", exit.city))?
     .with_context(|| format!("could not reach the {} exit", exit.city))
+}
+
+/// Why an exit last refused this device, until a handshake succeeds.
+static LAST_REFUSAL: CtxField<std::sync::Mutex<Option<serde_json::Value>>> =
+    |_| std::sync::Mutex::new(None);
+
+fn note_refusal(ctx: &AnyCtx<Config>, city: &str, refusal: &Refusal) {
+    tracing::warn!(exit = city, reason = refusal.reason.as_str(), "{refusal}");
+    *ctx.get(LAST_REFUSAL).lock().unwrap() = Some(serde_json::json!({
+        "reason": refusal.reason,
+        "exit": city,
+        "exit_time": refusal.exit_time,
+        "device_time": refusal.device_time,
+        "message": refusal.message(),
+        "at": geph5_misc_rpc::kestrel::now_secs(),
+    }));
+}
+
+/// The last refusal (for `conn_info`): `{reason, exit, exit_time,
+/// device_time, message, at}`, or None.
+pub fn last_refusal(ctx: &AnyCtx<Config>) -> Option<serde_json::Value> {
+    ctx.get(LAST_REFUSAL).lock().unwrap().clone()
 }
 
 /// Connects one session to the exit in use, or (automatic mode) to whichever
@@ -337,7 +494,7 @@ pub async fn connect(
 
     let mut racing = FuturesUnordered::new();
     for (i, e) in first {
-        racing.push(attempt(ctx, i, e));
+        racing.push(attempt(ctx, i, e, true));
     }
     let mut waiting = rest;
     let mut errors = Vec::new();
@@ -352,7 +509,7 @@ pub async fn connect(
                     // the active exit failed outright: don't wait out its head start
                     if racing.is_empty() {
                         for (i, e) in waiting.drain(..) {
-                            racing.push(attempt(ctx, i, e));
+                            racing.push(attempt(ctx, i, e, true));
                         }
                         if racing.is_empty() {
                             anyhow::bail!("no exit answered: {}", errors.join("; "));
@@ -363,7 +520,7 @@ pub async fn connect(
             },
             _ = &mut head_start, if !waiting.is_empty() => {
                 for (i, e) in waiting.drain(..) {
-                    racing.push(attempt(ctx, i, e));
+                    racing.push(attempt(ctx, i, e, true));
                 }
             }
         }
@@ -457,6 +614,57 @@ mod tests {
         disguised.disguise = Some("wss://edge.example.dev/k/abc".into());
         let next2 = merged(&next, &[disguised.clone()]).unwrap();
         assert_eq!(next2, [frankfurt, disguised]);
+    }
+
+    #[test]
+    fn a_known_exit_at_a_new_address_is_followed() {
+        let frankfurt = exit("Frankfurt", 'a');
+        let chicago = exit("Chicago", 'b');
+        let mut moved = chicago.clone();
+        moved.endpoint = "203.0.113.9:443".into();
+        let next = merged(&[frankfurt.clone(), chicago.clone()], &[moved.clone()]).unwrap();
+        // same place in the list, new address
+        assert_eq!(next, [frankfurt.clone(), moved.clone()]);
+        // told again: nothing to do
+        assert!(merged(&next, &[moved]).is_none());
+        // a malformed new address is ignored
+        let mut bad = chicago.clone();
+        bad.endpoint = "nowhere".into();
+        assert!(merged(&[frankfurt, chicago], &[bad]).is_none());
+    }
+
+    #[test]
+    fn a_network_change_brings_new_disguised_addresses() {
+        let mut chicago = exit("Chicago", 'b');
+        chicago.disguise_addrs = vec!["104.21.25.78:443".into()];
+        let list = [exit("Frankfurt", 'a'), chicago];
+        let given = |city: &str, addrs: &[&str]| {
+            std::collections::BTreeMap::from([(
+                city.to_string(),
+                addrs.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+            )])
+        };
+        let next = with_disguise_addrs(&list, &given("chicago", &["172.67.1.2:443", "[2606:4700::1]:443"])).unwrap();
+        assert_eq!(next[1].disguise_addrs, ["172.67.1.2:443", "[2606:4700::1]:443"]);
+        assert!(next[0].disguise_addrs.is_empty());
+        // an empty list clears them
+        assert!(with_disguise_addrs(&list, &given("Chicago", &[])).unwrap()[1].disguise_addrs.is_empty());
+        assert!(with_disguise_addrs(&list, &given("Chicago", &["edge.example:443"])).is_err());
+        assert!(with_disguise_addrs(&list, &given("Paris", &["192.0.2.1:443"])).is_err());
+    }
+
+    #[test]
+    fn only_a_clearly_faster_exit_is_worth_moving_to() {
+        let ms = Duration::from_millis;
+        // the exit in use didn't answer: move
+        assert!(clearly_faster(None, ms(400)));
+        // a far exit (180 ms) after a failover, the near one back (40 ms)
+        assert!(clearly_faster(Some(ms(180)), ms(40)));
+        // two close exits: stay put
+        assert!(!clearly_faster(Some(ms(100)), ms(85)));
+        assert!(!clearly_faster(Some(ms(40)), ms(25)));
+        // never to a slower one
+        assert!(!clearly_faster(Some(ms(40)), ms(60)));
     }
 
     #[test]

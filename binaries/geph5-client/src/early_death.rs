@@ -30,6 +30,11 @@ impl EarlyDeathTracker {
         self.record_at(addr, lifetime, Instant::now());
     }
 
+    /// Forgets every penalty (the network changed: old deaths say nothing).
+    pub(crate) fn clear(&self) {
+        self.entries.lock().clear();
+    }
+
     pub(crate) fn record_healthy(&self, addr: SocketAddr) {
         self.entries.lock().remove(&addr);
     }

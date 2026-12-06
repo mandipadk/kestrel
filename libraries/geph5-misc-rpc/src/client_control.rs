@@ -10,7 +10,18 @@ use serde_json::Value;
 #[serde(tag = "state")]
 pub enum ConnInfo {
     Disconnected,
-    Connecting,
+    Connecting {
+        /// Kestrel: why an exit last refused this device, in words for the
+        /// owner ("This device's key was revoked"), until a connection
+        /// succeeds. Absent otherwise, so the old `{"state": "Connecting"}`
+        /// still reads.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        /// Kestrel: the same refusal in detail: `{reason, exit, exit_time,
+        /// device_time, message, at}`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_refusal: Option<Value>,
+    },
     Connected { sessions: Vec<ConnectedInfo> },
 }
 
@@ -58,6 +69,17 @@ pub trait ControlProtocol {
     /// Kestrel: asks the exit about this device through the tunnel.
     /// `request` is "status", "shield-pause" or "shield-resume".
     async fn kestrel_exit(&self, request: String) -> Result<serde_json::Value, String>;
+    /// Kestrel: for the apps on wake and when the network changes. Takes
+    /// `{"reason": "wake" | "path" | ..., "disguise_addrs": {"<city>":
+    /// ["ip:port", ...]}}` (both optional): replaces each named exit's
+    /// looked-up disguised addresses with the ones given (the tunnel looks
+    /// them up outside its own resolver), closes every session, dials again
+    /// without waiting out the retry backoff, and rechecks which exit is
+    /// fastest. Answers `{"closed_sessions": n, "disguise_addrs_set": [city]}`.
+    async fn kestrel_network_changed(
+        &self,
+        change: serde_json::Value,
+    ) -> Result<serde_json::Value, String>;
 }
 
 #[derive(Serialize, Deserialize, Clone)]

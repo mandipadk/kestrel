@@ -160,12 +160,102 @@ impl DeviceCredential {
         if self.timestamp.abs_diff(now) > MAX_CLOCK_SKEW_SECS {
             anyhow::bail!("credential timestamp outside the allowed window");
         }
+        self.verify_signature(pubkey, crypt_hello)
+    }
+
+    /// Checks only the signature, whatever the time it carries: tells a
+    /// device whose clock is off from a stranger.
+    pub fn verify_signature(
+        &self,
+        pubkey: &VerifyingKey,
+        crypt_hello: &ClientCryptHello,
+    ) -> anyhow::Result<()> {
         pubkey
             .verify(
                 &signed_message(&self.device, self.timestamp, crypt_hello),
                 &self.signature,
             )
             .map_err(|_| anyhow::anyhow!("bad device signature"))
+    }
+}
+
+/// Why an exit refused a device it knows. The exit sends it in its signed
+/// answer to the device's hello (`ExitHelloInner::Reject`), so it can't be
+/// forged or replayed; strangers get no answer at all.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Refusal {
+    /// "revoked" (the device's key was revoked) or "clock_skew" (the
+    /// device's clock is too far from the exit's).
+    pub reason: String,
+    /// The exit's clock when it refused (unix seconds).
+    pub exit_time: u64,
+    /// The time the device's hello carried (unix seconds).
+    pub device_time: u64,
+}
+
+const REFUSAL_PREFIX: &str = "kestrel-refusal:";
+
+impl Refusal {
+    pub fn revoked(device_time: u64, exit_time: u64) -> Self {
+        Self {
+            reason: "revoked".into(),
+            exit_time,
+            device_time,
+        }
+    }
+
+    pub fn clock_skew(device_time: u64, exit_time: u64) -> Self {
+        Self {
+            reason: "clock_skew".into(),
+            exit_time,
+            device_time,
+        }
+    }
+
+    /// The text for `ExitHelloInner::Reject`.
+    pub fn to_reject(&self) -> String {
+        format!(
+            "{REFUSAL_PREFIX}{}",
+            serde_json::to_string(self).expect("a refusal always serializes")
+        )
+    }
+
+    /// Reads a refusal back from a reject's text (None for other rejects).
+    pub fn from_reject(text: &str) -> Option<Self> {
+        serde_json::from_str(text.strip_prefix(REFUSAL_PREFIX)?).ok()
+    }
+
+    /// For the owner, in plain words.
+    pub fn message(&self) -> String {
+        match self.reason.as_str() {
+            "revoked" => "This device's key was revoked".into(),
+            "clock_skew" => {
+                let skew = self.device_time as i64 - self.exit_time as i64;
+                let dir = if skew >= 0 { "fast" } else { "slow" };
+                format!(
+                    "This device's clock is {} off ({dir})",
+                    human_secs(skew.unsigned_abs())
+                )
+            }
+            other => format!("The exit refused this device ({other})"),
+        }
+    }
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message())
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+fn human_secs(secs: u64) -> String {
+    match secs {
+        s if s < 120 => format!("{s} seconds"),
+        s if s < 7200 => format!("{} minutes", s / 60),
+        s if s < 172_800 => format!("{} hours", s / 3600),
+        s => format!("{} days", s / 86_400),
     }
 }
 
@@ -218,6 +308,42 @@ mod tests {
             serde_json::from_str(r#"{"name":"macbook","secret":"00"}"#).unwrap();
         assert!(!dev.stealth);
         assert!(KestrelDevice::generate("new").stealth);
+    }
+
+    #[test]
+    fn refusals_round_trip_through_a_reject() {
+        let r = Refusal::clock_skew(1_000_000 + 3600, 1_000_000);
+        assert_eq!(Refusal::from_reject(&r.to_reject()), Some(r.clone()));
+        assert_eq!(r.message(), "This device's clock is 60 minutes off (fast)");
+        assert_eq!(
+            Refusal::clock_skew(10, 430).message(),
+            "This device's clock is 7 minutes off (slow)"
+        );
+        assert_eq!(Refusal::from_reject("exit rejected for another reason"), None);
+        assert_eq!(Refusal::revoked(1, 2).message(), "This device's key was revoked");
+    }
+
+    #[test]
+    fn a_skewed_credential_still_has_a_good_signature() {
+        let dev = KestrelDevice::generate("macbook");
+        let h = hello();
+        let cred = DeviceCredential::sign(&dev, &h).unwrap();
+        let pk = dev.signing_key().unwrap().verifying_key();
+        assert!(cred.verify(&pk, &h, now_secs() + 3600).is_err());
+        cred.verify_signature(&pk, &h).unwrap();
+        let other = KestrelDevice::generate("macbook").signing_key().unwrap().verifying_key();
+        assert!(cred.verify_signature(&other, &h).is_err());
+    }
+
+    #[test]
+    fn credential_signature_is_64_plain_bytes_on_the_wire() {
+        // exits and apps from before the ed25519-dalek 3 upgrade read it so
+        let dev = KestrelDevice::generate("macbook");
+        let cred = DeviceCredential::sign(&dev, &hello()).unwrap();
+        let wire = cred.stdcode();
+        let head = (&cred.device, cred.timestamp).stdcode();
+        assert_eq!(wire.len(), head.len() + 64);
+        assert_eq!(&wire[head.len()..], &cred.signature.to_bytes()[..]);
     }
 
     #[test]

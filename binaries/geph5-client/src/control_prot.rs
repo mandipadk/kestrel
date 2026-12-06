@@ -49,7 +49,14 @@ impl ControlProtocol for ControlProtocolImpl {
         }
         let connected_infos = connected_infos(&self.ctx);
         if connected_infos.is_empty() {
-            ConnInfo::Connecting
+            let last_refusal = crate::kestrel_exits::last_refusal(&self.ctx);
+            ConnInfo::Connecting {
+                reason: last_refusal
+                    .as_ref()
+                    .and_then(|r| r["message"].as_str())
+                    .map(str::to_string),
+                last_refusal,
+            }
         } else {
             ConnInfo::Connected {
                 sessions: connected_infos,
@@ -246,6 +253,30 @@ impl ControlProtocol for ControlProtocolImpl {
             crate::kestrel_exits::learn(&self.ctx, exits);
         }
         Ok(report)
+    }
+
+    async fn kestrel_network_changed(&self, change: Value) -> Result<Value, String> {
+        if self.ctx.init().kestrel_device.is_none() {
+            return Err("not a Kestrel device".into());
+        }
+        let reason: String = change["reason"]
+            .as_str()
+            .unwrap_or("unknown")
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .take(32)
+            .collect();
+        let set = match change.get("disguise_addrs") {
+            None | Some(Value::Null) => vec![],
+            Some(addrs) => {
+                let addrs: std::collections::BTreeMap<String, Vec<String>> =
+                    serde_json::from_value(addrs.clone())
+                        .map_err(|e| format!("disguise_addrs: {e}"))?;
+                crate::kestrel_exits::set_disguise_addrs(&self.ctx, &addrs)?
+            }
+        };
+        let closed = crate::session::reconnect(&self.ctx, &reason);
+        Ok(json!({ "closed_sessions": closed, "disguise_addrs_set": set }))
     }
 }
 
