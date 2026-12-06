@@ -353,10 +353,15 @@ final class TunnelModel: ObservableObject {
                 try? await Task.sleep(nanoseconds: attempt < 24 ? 5_000_000_000 : 30_000_000_000)
                 attempt += 1
                 guard !Task.isCancelled, let self, self.settingsUnreadable || self.removalPending else { break }
+                // the app's own save under way: read once it is done
+                if self.installing { continue }
                 let generationBefore = self.generation
+                let savesBefore = self.saves
                 let read = await self.readSaved()
                 // cancelled or removed while it read: what it read is gone
                 guard !Task.isCancelled, self.generation == generationBefore, !self.forgetting else { break }
+                // a save overlapped the read: what it read is out of date
+                if self.saves != savesBefore || self.installing { continue }
                 switch read {
                 case .unreadable:
                     continue
@@ -504,13 +509,17 @@ final class TunnelModel: ObservableObject {
     /// or there was nothing to finish (false: `m` is a live configuration
     /// to adopt, or the removal failed again).
     private func finishPendingRemoval(_ m: NETunnelProviderManager) async -> Bool {
-        guard removalPending else { return false }
+        // never while a setup saves (it may be saving into this very configuration)
+        guard removalPending, !installing else { return false }
         let key = (m.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["key"] as? String
         guard KeyBackup.isLeftover(configurationKey: key, current: device) else {
             // set up again since (the new key went into the old configuration): keep it
             removalPending = false
             return false
         }
+        // holds off saves meanwhile, as a save does
+        installing = true
+        defer { installing = false }
         m.connection.stopVPNTunnel()
         do {
             try await m.removeFromPreferences()
