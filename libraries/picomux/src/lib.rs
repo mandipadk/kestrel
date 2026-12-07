@@ -129,6 +129,30 @@ impl RxClock {
 /// A probe skips its ping when the peer was heard this recently.
 const PROBE_FRESH: Duration = Duration::from_millis(500);
 
+/// A request to check the peer is there.
+#[derive(Clone, Copy, Debug)]
+struct ProbeReq {
+    timeout: Duration,
+    /// Ping even if the peer was heard within `PROBE_FRESH`.
+    always: bool,
+}
+
+impl ProbeReq {
+    /// Merges probes in flight: the shortest timeout, and a ping if any of
+    /// them wants one regardless.
+    fn merge(self, other: Self) -> Self {
+        Self {
+            timeout: self.timeout.min(other.timeout),
+            always: self.always || other.always,
+        }
+    }
+
+    /// Whether this probe needs a ping, the peer having been quiet `quiet`.
+    fn wants_ping(self, quiet: Duration) -> bool {
+        self.always || quiet >= PROBE_FRESH
+    }
+}
+
 /// The timeout for a probe: at least `requested`, and never less than a few
 /// round trips on this mux as measured, so a slow link isn't taken for dead.
 fn probe_timeout(requested: Duration, stats: Option<PingStats>) -> Duration {
@@ -145,12 +169,14 @@ pub struct PicoMux {
     recv_accepted: async_channel::Receiver<Stream>,
     send_liveness: async_channel::Sender<LivenessConfig>,
     liveness: LivenessConfig,
-    send_probe: async_channel::Sender<Duration>,
+    send_probe: async_channel::Sender<ProbeReq>,
     misses: Arc<AtomicU32>,
 
     ping_stats: Arc<Mutex<Option<PingStats>>>,
 
     debloat: Arc<AtomicBool>,
+    /// Set when the mux is killed or dies, before its streams are torn down,
+    /// so a stream that fails because the mux died sees it dead already.
     killed: Arc<AtomicBool>,
     kill_tx: Mutex<Option<oneshot::Sender<std::io::Error>>>,
 }
@@ -183,6 +209,7 @@ impl PicoMux {
                 misses.clone(),
                 ping_stats.clone(),
                 debloat.clone(),
+                killed.clone(),
                 kill_rx,
             )
             .map(Arc::new),
@@ -252,7 +279,21 @@ impl PicoMux {
     /// anything else arrives within `timeout` (stretched to a few measured
     /// round trips on a slow link). Returns at once; probes in flight merge.
     pub fn probe(&self, timeout: Duration) {
-        let _ = self.send_probe.try_send(timeout);
+        let _ = self.send_probe.try_send(ProbeReq {
+            timeout,
+            always: false,
+        });
+    }
+
+    /// Like [`probe`](Self::probe), but always sends a ping, however
+    /// recently the peer was heard. For after a sleep: on some systems the
+    /// monotonic clock stops while the device sleeps, so the last thing
+    /// heard before it can look moments old.
+    pub fn probe_now(&self, timeout: Duration) {
+        let _ = self.send_probe.try_send(ProbeReq {
+            timeout,
+            always: true,
+        });
     }
 
     /// Accepts a new stream from the peer.
@@ -316,10 +357,11 @@ async fn picomux_inner(
     send_accepted: async_channel::Sender<Stream>,
     mut recv_open_req: Receiver<(Bytes, oneshot::Sender<Stream>)>,
     recv_liveness: async_channel::Receiver<LivenessConfig>,
-    recv_probe: async_channel::Receiver<Duration>,
+    recv_probe: async_channel::Receiver<ProbeReq>,
     misses: Arc<AtomicU32>,
     ping_stats: Arc<Mutex<Option<PingStats>>>,
     debloat: Arc<AtomicBool>,
+    dead: Arc<AtomicBool>,
     kill_rx: oneshot::Receiver<std::io::Error>,
 ) -> Result<Infallible, std::io::Error> {
     let rx_clock = RxClock::new();
@@ -490,7 +532,7 @@ async fn picomux_inner(
         enum Event {
             Tick,
             Config(LivenessConfig),
-            Probe(Duration),
+            Probe(ProbeReq),
         }
         let mut lc: Option<LivenessConfig> = None;
         loop {
@@ -517,7 +559,7 @@ async fn picomux_inner(
             };
             let probe = async {
                 match recv_probe.recv().await {
-                    Ok(timeout) => Event::Probe(timeout),
+                    Ok(req) => Event::Probe(req),
                     Err(_) => futures_util::future::pending().await,
                 }
             };
@@ -536,12 +578,12 @@ async fn picomux_inner(
                 }
                 Event::Probe(mut requested) => {
                     while let Ok(other) = recv_probe.try_recv() {
-                        requested = requested.min(other);
+                        requested = requested.merge(other);
                     }
-                    if rx_clock.quiet_for() < PROBE_FRESH {
+                    if !requested.wants_ping(rx_clock.quiet_for()) {
                         continue;
                     }
-                    (probe_timeout(requested, *ping_stats.lock()), 1)
+                    (probe_timeout(requested.timeout, *ping_stats.lock()), 1)
                 }
             };
             let ping_body: Bytes = serde_json::to_vec(&PingInfo {
@@ -576,7 +618,7 @@ async fn picomux_inner(
                 enum Wait {
                     Pong,
                     Timer,
-                    Probe(Duration),
+                    Probe(ProbeReq),
                     Config(LivenessConfig),
                 }
                 let pong = async {
@@ -591,7 +633,7 @@ async fn picomux_inner(
                 };
                 let probe = async {
                     match recv_probe.recv().await {
-                        Ok(timeout) => Wait::Probe(timeout),
+                        Ok(req) => Wait::Probe(req),
                         Err(_) => futures_util::future::pending().await,
                     }
                 };
@@ -626,11 +668,15 @@ async fn picomux_inner(
                         }
                         break;
                     }
-                    Wait::Probe(requested) => {
-                        if rx_clock.quiet_for() >= PROBE_FRESH {
+                    Wait::Probe(mut requested) => {
+                        while let Ok(other) = recv_probe.try_recv() {
+                            requested = requested.merge(other);
+                        }
+                        if requested.wants_ping(rx_clock.quiet_for()) {
                             // only what comes after the probe proves the
                             // peer is there now: send a fresh ping for it
-                            let by = Instant::now() + probe_timeout(requested, *ping_stats.lock());
+                            let by = Instant::now()
+                                + probe_timeout(requested.timeout, *ping_stats.lock());
                             dead_at = dead_at.min(by);
                             heard_before = rx_clock.mark();
                             send_ping();
@@ -740,6 +786,9 @@ async fn picomux_inner(
         }
     };
     let result = (open_req_loop, ping_loop, read_loop, kill_fut).race().await;
+    // before the streams close (as this returns), so none of them sees the
+    // mux still alive
+    dead.store(true, Ordering::Release);
     if let Err(e) = &result {
         tracing::warn!(
             err = %e,
@@ -1118,6 +1167,98 @@ mod tests {
                 .await
                 .expect("a frame from before the probe hid a dead peer")
                 .unwrap_err();
+        })
+    }
+
+    /// A peer that answers pings while `answer` is set and otherwise only
+    /// reads what the mux sends.
+    fn answering_peer(
+        mut peer_read: tokio::io::DuplexStream,
+        peer_write: Arc<futures_util::lock::Mutex<tokio::io::DuplexStream>>,
+        answer: Arc<AtomicBool>,
+    ) -> Task<()> {
+        spawn(async move {
+            while let Ok(frame) = Frame::read(&mut peer_read).await {
+                if frame.header.command == CMD_PING && answer.load(Ordering::SeqCst) {
+                    let pong = Frame::new_empty(0, CMD_PONG).bytes();
+                    if peer_write.lock().await.write_all(&pong).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn probe_now_pings_a_peer_heard_moments_ago() {
+        block_on(async move {
+            let (mut mux, peer_read, peer_write) = raw_peer();
+            mux.set_liveness(LivenessConfig {
+                ping_interval: Duration::from_secs(1800),
+                timeout: Duration::from_secs(30),
+            });
+            let peer_write = Arc::new(futures_util::lock::Mutex::new(peer_write));
+            let answer = Arc::new(AtomicBool::new(true));
+            let _peer = answering_peer(peer_read, peer_write.clone(), answer.clone());
+            // the opening ping is answered; then the peer goes silent (the
+            // device slept and the exit forgot it)
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(mux.ping_stats().is_some(), "the opening ping was not answered");
+            answer.store(false, Ordering::SeqCst);
+            let nop = Frame::new_empty(0, CMD_NOP).bytes();
+
+            // heard just now: a plain probe trusts that and sends nothing
+            peer_write.lock().await.write_all(&nop).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            mux.probe(Duration::from_millis(300));
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            assert!(mux.is_alive(), "a plain probe pinged a peer heard moments ago");
+
+            // probe_now pings anyway, and the silent peer is found dead
+            peer_write.lock().await.write_all(&nop).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            mux.probe_now(Duration::from_millis(300));
+            mux.wait_until_dead()
+                .timeout(Duration::from_secs(3))
+                .await
+                .expect("probe_now trusted a peer heard moments ago")
+                .unwrap_err();
+        })
+    }
+
+    #[test]
+    fn probe_now_during_a_ping_pings_a_peer_heard_moments_ago() {
+        block_on(async move {
+            let (mut mux, peer_read, mut peer_write) = raw_peer();
+            mux.set_liveness(LivenessConfig {
+                ping_interval: Duration::from_secs(1800),
+                timeout: Duration::from_secs(30),
+            });
+            let _reader = spawn(count_pings(peer_read, Arc::new(AtomicU64::new(0))));
+            // the opening ping waits out its 30 s; the peer was heard just now
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            peer_write
+                .write_all(&Frame::new_empty(0, CMD_NOP).bytes())
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            mux.probe_now(Duration::from_millis(300));
+            mux.wait_until_dead()
+                .timeout(Duration::from_secs(3))
+                .await
+                .expect("probe_now during a ping trusted a peer heard moments ago")
+                .unwrap_err();
+        })
+    }
+
+    #[test]
+    fn probe_now_leaves_a_live_peer_alone() {
+        block_on(async move {
+            let (a, b) = setup_picomux_pair().await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            a.probe_now(Duration::from_millis(300));
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            assert!(a.is_alive() && b.is_alive());
         })
     }
 

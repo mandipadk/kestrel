@@ -651,10 +651,13 @@ impl SessionPool {
 }
 
 impl SessionPool {
-    /// Checks every session is still answering; one that doesn't closes.
-    fn probe_all(&self) {
+    /// After a sleep: checks every session is still answering; one that
+    /// doesn't closes. Every session gets a ping, however recently it was
+    /// heard: on Apple devices the clock stops while the device sleeps, so
+    /// the last packet before the sleep can look moments old.
+    fn probe_all_after_sleep(&self) {
         for s in self.inner.lock().sessions.iter() {
-            s.mux.probe(crate::kestrel_exits::PING_TIMEOUT);
+            s.mux.probe_now(crate::kestrel_exits::PING_TIMEOUT);
         }
     }
 
@@ -688,11 +691,12 @@ static RECONNECT: CtxField<Reconnect> = |_| Reconnect {
 /// rechecks which exit is fastest. Returns the sessions closed at once.
 pub(crate) fn reconnect(ctx: &AnyCtx<Config>, reason: &str) -> usize {
     let pool = ctx.get(SESSION_POOL);
-    let closed = if reason == "wake" {
-        pool.probe_all();
-        0
-    } else {
-        pool.kill_where(|_| true, "reconnecting")
+    let closed = match reason {
+        "wake" => {
+            pool.probe_all_after_sleep();
+            0
+        }
+        _ => pool.kill_where(|_| true, "reconnecting"),
     };
     ctx.get(EARLY_DEATHS).clear();
     let r = ctx.get(RECONNECT);
@@ -822,55 +826,71 @@ pub async fn open_conn(
     };
 
     let (session, guard) = wait_for_session(ctx).await;
-    match open_tunnel_on_session(ctx, &session, &cmd).await {
-        Ok(conn) => Ok(wrap_stream(ctx, &session, conn, guard)),
-        Err(OpenTunnelError::RemoteRejected(err)) => Err(err),
-        Err(OpenTunnelError::Transport(err)) => {
-            let dead_session_id = session.id;
-            let session_died = !session.mux.is_alive();
-            drop(guard);
+    let mut err = match open_tunnel_on_session(ctx, &session, &cmd).await {
+        Ok(conn) => return Ok(wrap_stream(ctx, &session, conn, guard)),
+        Err(OpenTunnelError::RemoteRejected(err)) => return Err(err),
+        Err(OpenTunnelError::Transport(err)) => err,
+    };
+    drop(guard);
+    if session.mux.is_alive() {
+        // only this stream failed; the session is fine
+        tracing::warn!(
+            session_id = session.id,
+            bridge = %session.bridge_addr,
+            protocol,
+            host = %dest_addr,
+            err = %format_args!("{err:#}"),
+            "tunnel open failed on session"
+        );
+        return Err(err);
+    }
 
-            // If the selected session died right as we opened on it, transparently
-            // fail over once to another healthy active session if one exists.
-            if session_died
-                && let Some((fallback, fallback_guard)) = ctx
-                    .get(SESSION_POOL)
-                    .select_session(Some(dead_session_id), false)
-            {
-                tracing::debug!(
-                    failed_session_id = dead_session_id,
-                    fallback_session_id = fallback.id,
-                    protocol,
-                    host = %dest_addr,
-                    err = %format_args!("{err:#}"),
-                    "retrying tunnel open on another healthy session"
-                );
-                match open_tunnel_on_session(ctx, &fallback, &cmd).await {
-                    Ok(conn) => return Ok(wrap_stream(ctx, &fallback, conn, fallback_guard)),
-                    Err(OpenTunnelError::RemoteRejected(retry_err)) => return Err(retry_err),
-                    Err(OpenTunnelError::Transport(retry_err)) => {
-                        tracing::warn!(
-                            session_id = fallback.id,
-                            bridge = %fallback.bridge_addr,
-                            protocol,
-                            host = %dest_addr,
-                            err = %format_args!("{retry_err:#}"),
-                            "tunnel open failed on fallback session"
-                        );
-                        return Err(retry_err);
-                    }
-                }
-            }
-
+    // The session died under the open: it was dead already (after a wake,
+    // a session that died during the sleep is offered until its probe
+    // fails) or died just then. The connection isn't at fault, so it goes
+    // to another session, waiting for one as a new connection would (a
+    // replacement when every session died), for at most the open timeout.
+    let mut dead_session = session;
+    let give_up_at = Instant::now() + TUNNEL_OPEN_TIMEOUT;
+    loop {
+        let Some((next, next_guard)) = wait_for_session_until(ctx, give_up_at).await else {
             tracing::warn!(
-                session_id = dead_session_id,
-                bridge = %session.bridge_addr,
+                session_id = dead_session.id,
+                bridge = %dead_session.bridge_addr,
                 protocol,
                 host = %dest_addr,
                 err = %format_args!("{err:#}"),
-                "tunnel open failed on session"
+                "tunnel open failed: its session died and no other came up in time"
             );
-            Err(err)
+            return Err(err);
+        };
+        tracing::debug!(
+            failed_session_id = dead_session.id,
+            fallback_session_id = next.id,
+            protocol,
+            host = %dest_addr,
+            err = %format_args!("{err:#}"),
+            "session died under a tunnel open; retrying on another"
+        );
+        match open_tunnel_on_session(ctx, &next, &cmd).await {
+            Ok(conn) => return Ok(wrap_stream(ctx, &next, conn, next_guard)),
+            Err(OpenTunnelError::RemoteRejected(retry_err)) => return Err(retry_err),
+            Err(OpenTunnelError::Transport(retry_err)) => {
+                drop(next_guard);
+                if next.mux.is_alive() || Instant::now() >= give_up_at {
+                    tracing::warn!(
+                        session_id = next.id,
+                        bridge = %next.bridge_addr,
+                        protocol,
+                        host = %dest_addr,
+                        err = %format_args!("{retry_err:#}"),
+                        "tunnel open failed on fallback session"
+                    );
+                    return Err(retry_err);
+                }
+                err = retry_err;
+                dead_session = next;
+            }
         }
     }
 }
@@ -908,6 +928,18 @@ async fn wait_for_session(ctx: &AnyCtx<Config>) -> (Arc<ConnectedSession>, Sessi
     let pool = ctx.get(SESSION_POOL);
     pool.state_notify
         .wait_until(|| pool.select_session(None, true))
+        .await
+}
+
+/// Waits for a session to open a retried stream on, until `deadline`.
+async fn wait_for_session_until(
+    ctx: &AnyCtx<Config>,
+    deadline: Instant,
+) -> Option<(Arc<ConnectedSession>, SessionUseGuard)> {
+    let pool = ctx.get(SESSION_POOL);
+    pool.state_notify
+        .wait_until(|| pool.select_session(None, false))
+        .timeout(deadline.saturating_duration_since(Instant::now()))
         .await
 }
 
@@ -2172,6 +2204,137 @@ mod tests {
         // past the probe's timeout: the peer answered, so it is still open
         tokio::time::sleep(crate::kestrel_exits::PING_TIMEOUT + Duration::from_secs(1)).await;
         assert!(s1.mux.is_alive(), "a session that answers stays open");
+    }
+
+    /// A session whose peer is gone without a word: nothing it sends is
+    /// read or answered. The returned ends must be kept for it to stay so.
+    fn silent_session(
+        id: u64,
+        exit_pubkey: [u8; 32],
+    ) -> (
+        Arc<ConnectedSession>,
+        (tokio::io::DuplexStream, tokio::io::DuplexStream),
+    ) {
+        let (a_write, b_read) = tokio::io::duplex(1 << 16);
+        let (b_write, a_read) = tokio::io::duplex(1 << 16);
+        let (s, _unused_peer) = dummy_session(id, exit_pubkey, Instant::now());
+        let s = Arc::new(ConnectedSession {
+            mux: Arc::new(PicoMux::new(a_read, a_write)),
+            id: s.id,
+            exit_pubkey: s.exit_pubkey,
+            exit_label: s.exit_label.clone(),
+            bridge_addr: s.bridge_addr,
+            connected_info: s.connected_info.clone(),
+            connected_at: s.connected_at,
+            accounting: s.accounting.clone(),
+            uses: Arc::new(SessionUseCounter::new()),
+            pending_opens: AtomicUsize::new(0),
+            latency: Mutex::new(LatencyTracker::default()),
+            state: Mutex::new(SessionState::Active),
+            retire_notify: async_event::Event::new(),
+            kestrel_exit: None,
+        });
+        (s, (b_read, b_write))
+    }
+
+    /// Plays the exit on `peer`: every stream opened gets a success reply.
+    fn answer_opens(peer: PicoMux) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut streams = vec![];
+            while let Ok(mut stream) = peer.accept().await {
+                let reply = serde_json::to_vec(&RichTunnelResponse::Success {
+                    resolved_addr: SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 443)),
+                    open_ms: Some(1),
+                })
+                .unwrap();
+                if geph5_misc_rpc::write_prepend_length(&reply, &mut stream)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                streams.push(stream);
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn a_connection_right_after_a_wake_with_every_session_dead_gets_the_replacement() {
+        let ctx = test_ctx();
+        let pool = ctx.get(SESSION_POOL);
+        // both sessions died during the sleep; the last thing heard on them
+        // looks moments old (the clock stopped while the device slept)
+        let (dead1, _ends1) = silent_session(1, [7; 32]);
+        let (dead2, _ends2) = silent_session(2, [7; 32]);
+        pool.insert(dead1.clone());
+        pool.insert(dead2.clone());
+        let _drivers = [
+            tokio::spawn(drive_session(ctx.clone(), dead1.clone())),
+            tokio::spawn(drive_session(ctx.clone(), dead2.clone())),
+        ];
+
+        // the session manager: once no session is left, a new one connects
+        let (replacement, peer) = dummy_session(3, [7; 32], Instant::now());
+        let _exit = answer_opens(peer);
+        let manager = {
+            let ctx = ctx.clone();
+            let replacement = replacement.clone();
+            tokio::spawn(async move {
+                let pool = ctx.get(SESSION_POOL);
+                pool.state_notify
+                    .wait_until(|| (pool.snapshot().active_count == 0).then_some(()))
+                    .await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                pool.insert(replacement);
+            })
+        };
+
+        let started = Instant::now();
+        assert_eq!(reconnect(&ctx, "wake"), 0);
+        let conn = open_conn(&ctx, "tcp", "example.com:443")
+            .await
+            .expect("a connection right after a wake failed on a session that died in the sleep");
+        let took = started.elapsed();
+        manager.await.unwrap();
+        assert!(!dead1.mux.is_alive() && !dead2.mux.is_alive());
+        assert_eq!(replacement.uses.count(), 1, "the connection is not on the replacement");
+        // the probe's few seconds plus the replacement, well inside the open
+        // timeout
+        assert!(took < crate::kestrel_exits::PING_TIMEOUT * 3, "took {took:?}");
+        drop(conn);
+    }
+
+    #[tokio::test]
+    async fn a_connection_right_after_a_wake_stays_on_a_session_that_answers() {
+        let ctx = test_ctx();
+        let pool = ctx.get(SESSION_POOL);
+        let (s1, peer) = dummy_session(1, [8; 32], Instant::now());
+        let _exit = answer_opens(peer);
+        pool.insert(s1.clone());
+        assert_eq!(reconnect(&ctx, "wake"), 0);
+        let _conn = open_conn(&ctx, "tcp", "example.com:443")
+            .await
+            .expect("a connection on a session that answers failed");
+        assert_eq!(s1.uses.count(), 1);
+        tokio::time::sleep(crate::kestrel_exits::PING_TIMEOUT + Duration::from_secs(1)).await;
+        assert!(s1.mux.is_alive(), "a session that answers was closed");
+    }
+
+    #[tokio::test]
+    async fn a_connection_whose_session_died_gives_up_after_the_open_timeout() {
+        let ctx = test_ctx();
+        let pool = ctx.get(SESSION_POOL);
+        let (dead, _ends) = silent_session(1, [9; 32]);
+        pool.insert(dead.clone());
+        let _driver = tokio::spawn(drive_session(ctx.clone(), dead.clone()));
+        reconnect(&ctx, "wake");
+        // no replacement ever comes: the connection fails, but only after
+        // waiting for one as long as an open may take
+        let res = open_conn(&ctx, "tcp", "example.com:443")
+            .timeout(TUNNEL_OPEN_TIMEOUT + Duration::from_secs(15))
+            .await
+            .expect("the wait for a replacement was not bounded");
+        assert!(res.is_err());
     }
 
     #[tokio::test]
