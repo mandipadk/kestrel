@@ -24,7 +24,7 @@
 use std::{
     sync::{
         Arc, RwLock,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -613,6 +613,20 @@ pub(crate) fn clear_refusal(ctx: &AnyCtx<Config>) {
     ctx.get(LAST_REFUSAL).lock().unwrap().take();
 }
 
+/// Every refusal as it comes, so a connection waiting for a session can
+/// stop as soon as an exit refuses this device.
+struct Refusals {
+    count: AtomicU64,
+    last_message: std::sync::Mutex<String>,
+    notify: async_event::Event,
+}
+
+static REFUSALS: CtxField<Refusals> = |_| Refusals {
+    count: AtomicU64::new(0),
+    last_message: std::sync::Mutex::new(String::new()),
+    notify: async_event::Event::new(),
+};
+
 /// Keeps why an exit (`city`, or its address) refused this device.
 pub(crate) fn note_refusal(ctx: &AnyCtx<Config>, city: &str, refusal: &Refusal) {
     tracing::warn!(exit = city, reason = refusal.reason.as_str(), "{refusal}");
@@ -624,6 +638,26 @@ pub(crate) fn note_refusal(ctx: &AnyCtx<Config>, city: &str, refusal: &Refusal) 
         "message": refusal.message(),
         "at": geph5_misc_rpc::kestrel::now_secs(),
     }));
+    let refusals = ctx.get(REFUSALS);
+    *refusals.last_message.lock().unwrap() = refusal.message();
+    refusals.count.fetch_add(1, Ordering::SeqCst);
+    refusals.notify.notify_all();
+}
+
+/// How many refusals there have been so far (for `refused_since`).
+pub(crate) fn refusal_count(ctx: &AnyCtx<Config>) -> u64 {
+    ctx.get(REFUSALS).count.load(Ordering::SeqCst)
+}
+
+/// Waits until an exit refuses this device, counting only refusals after
+/// the first `seen`, and answers why, in words for the owner.
+pub(crate) async fn refused_since(ctx: &AnyCtx<Config>, seen: u64) -> String {
+    let refusals = ctx.get(REFUSALS);
+    refusals
+        .notify
+        .wait_until(|| (refusals.count.load(Ordering::SeqCst) != seen).then_some(()))
+        .await;
+    refusals.last_message.lock().unwrap().clone()
 }
 
 /// The last refusal (for `conn_info`): `{reason, exit, exit_time,

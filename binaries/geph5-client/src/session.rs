@@ -837,6 +837,9 @@ pub async fn open_conn(
     };
 
     let (session, guard) = wait_for_session(ctx).await;
+    // One limit for the whole open, retries and all, counted from here.
+    let give_up_at = Instant::now() + TUNNEL_OPEN_TIMEOUT;
+    let refusals_seen = crate::kestrel_exits::refusal_count(ctx);
     let mut err = match open_tunnel_on_session(ctx, &session, &cmd).await {
         Ok(conn) => return Ok(wrap_stream(ctx, &session, conn, guard)),
         Err(OpenTunnelError::RemoteRejected(err)) => return Err(err),
@@ -860,20 +863,35 @@ pub async fn open_conn(
     // a session that died during the sleep is offered until its probe
     // fails) or died just then. The connection isn't at fault, so it goes
     // to another session, waiting for one as a new connection would (a
-    // replacement when every session died), for at most the open timeout.
+    // replacement when every session died), within the same limit. If an
+    // exit refuses this device meanwhile (its key was revoked), no
+    // replacement is coming: it fails at once, saying why.
     let mut dead_session = session;
-    let give_up_at = Instant::now() + TUNNEL_OPEN_TIMEOUT;
     loop {
-        let Some((next, next_guard)) = wait_for_session_until(ctx, give_up_at).await else {
-            tracing::warn!(
-                session_id = dead_session.id,
-                bridge = %dead_session.bridge_addr,
-                protocol,
-                host = %dest_addr,
-                err = %format_args!("{err:#}"),
-                "tunnel open failed: its session died and no other came up in time"
-            );
-            return Err(err);
+        let (next, next_guard) = match wait_for_session_until(ctx, give_up_at, refusals_seen).await
+        {
+            Waited::Session(next, next_guard) => (next, next_guard),
+            Waited::Refused(why) => {
+                tracing::warn!(
+                    session_id = dead_session.id,
+                    protocol,
+                    host = %dest_addr,
+                    refusal = why.as_str(),
+                    "tunnel open failed: its session died and the exit refuses this device"
+                );
+                return Err(anyhow::anyhow!("the exit refused this device: {why}"));
+            }
+            Waited::TimedOut => {
+                tracing::warn!(
+                    session_id = dead_session.id,
+                    bridge = %dead_session.bridge_addr,
+                    protocol,
+                    host = %dest_addr,
+                    err = %format_args!("{err:#}"),
+                    "tunnel open failed: its session died and no other came up in time"
+                );
+                return Err(err);
+            }
         };
         tracing::debug!(
             failed_session_id = dead_session.id,
@@ -883,7 +901,8 @@ pub async fn open_conn(
             err = %format_args!("{err:#}"),
             "session died under a tunnel open; retrying on another"
         );
-        match open_tunnel_on_session(ctx, &next, &cmd).await {
+        let remaining = give_up_at.saturating_duration_since(Instant::now());
+        match open_tunnel_on_session_with_timeout(ctx, &next, &cmd, remaining).await {
             Ok(conn) => return Ok(wrap_stream(ctx, &next, conn, next_guard)),
             Err(OpenTunnelError::RemoteRejected(retry_err)) => return Err(retry_err),
             Err(OpenTunnelError::Transport(retry_err)) => {
@@ -942,16 +961,34 @@ async fn wait_for_session(ctx: &AnyCtx<Config>) -> (Arc<ConnectedSession>, Sessi
         .await
 }
 
-/// Waits for a session to open a retried stream on, until `deadline`.
+enum Waited {
+    Session(Arc<ConnectedSession>, SessionUseGuard),
+    /// An exit refused this device (why, in words).
+    Refused(String),
+    TimedOut,
+}
+
+/// Waits for a session to open a retried stream on, until `deadline`, or
+/// until an exit refuses this device (after the first `refusals_seen`).
 async fn wait_for_session_until(
     ctx: &AnyCtx<Config>,
     deadline: Instant,
-) -> Option<(Arc<ConnectedSession>, SessionUseGuard)> {
+    refusals_seen: u64,
+) -> Waited {
     let pool = ctx.get(SESSION_POOL);
-    pool.state_notify
-        .wait_until(|| pool.select_session(None, false))
+    let waited = async {
+        tokio::select! {
+            biased;
+            (session, guard) = pool.state_notify.wait_until(|| pool.select_session(None, false)) => {
+                Waited::Session(session, guard)
+            }
+            why = crate::kestrel_exits::refused_since(ctx, refusals_seen) => Waited::Refused(why),
+        }
+    };
+    waited
         .timeout(deadline.saturating_duration_since(Instant::now()))
         .await
+        .unwrap_or(Waited::TimedOut)
 }
 
 async fn open_tunnel_on_session(
@@ -2338,13 +2375,55 @@ mod tests {
         pool.insert(dead.clone());
         let _driver = tokio::spawn(drive_session(ctx.clone(), dead.clone()));
         reconnect(&ctx, "wake");
-        // no replacement ever comes: the connection fails, but only after
-        // waiting for one as long as an open may take
+        // no replacement ever comes: the connection fails once the open
+        // timeout, counted from when it started opening, is up (not that
+        // long again after the session is found dead)
+        let started = Instant::now();
         let res = open_conn(&ctx, "tcp", "example.com:443")
             .timeout(TUNNEL_OPEN_TIMEOUT + Duration::from_secs(15))
             .await
             .expect("the wait for a replacement was not bounded");
+        let took = started.elapsed();
         assert!(res.is_err());
+        assert!(
+            took >= TUNNEL_OPEN_TIMEOUT - Duration::from_secs(1)
+                && took < TUNNEL_OPEN_TIMEOUT + Duration::from_secs(3),
+            "gave up after {took:?}, not the open timeout"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_connection_whose_session_died_stops_waiting_when_the_exit_refuses_the_device() {
+        let ctx = test_ctx();
+        let pool = ctx.get(SESSION_POOL);
+        let (doomed, _ends) = silent_session(1, [11; 32]);
+        pool.insert(doomed.clone());
+        let _driver = tokio::spawn(drive_session(ctx.clone(), doomed.clone()));
+        // the exit revokes the device: it ends the session, and the redial
+        // is refused
+        let exit = {
+            let ctx = ctx.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                ctx.get(SESSION_POOL).kill_where(|_| true, "revoked");
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let now = geph5_misc_rpc::kestrel::now_secs();
+                crate::kestrel_exits::note_refusal(
+                    &ctx,
+                    "Test",
+                    &geph5_misc_rpc::kestrel::Refusal::revoked(now, now),
+                );
+            })
+        };
+        let started = Instant::now();
+        let err = open_conn(&ctx, "tcp", "example.com:443")
+            .await
+            .err()
+            .expect("a revoked device got a connection");
+        let took = started.elapsed();
+        exit.await.unwrap();
+        assert!(took < Duration::from_secs(3), "waited {took:?} for a replacement that can't come");
+        assert!(format!("{err:#}").contains("revoked"), "{err:#}");
     }
 
     /// A session whose link to its exit can be held up: while `hold` is in
