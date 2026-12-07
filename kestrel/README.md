@@ -55,11 +55,13 @@ No Geph broker, no Geph account, no paid plan.
   {"<city>": "wss://..."}}]` (all fields optional): it replaces those exits' looked-up disguised
   addresses (refusing ones looked up for a disguised address the exit no longer has), closes
   every session (on a wake, only those that stop answering; for "addresses", none), drops the
-  retry backoff, and rechecks which exit is fastest a few seconds later. When the answer names
-  a disguised address on another host than the tunnel looked up (or refuses a lookup as stale),
-  the tunnel looks the new host up at once and sends it in one more call with reason
-  "addresses"; it doesn't follow that call's answer up again. Answer: `{"closed_sessions": n,
-  "disguise_addrs_set": [city, ...], "errors": [...], "disguises": {"<city>": "wss://..."}}`.
+  retry backoff, and (except for "addresses") rechecks which exit is fastest a few seconds
+  later. On a wake, a session counts as stopped once it has not answered for 12 seconds over
+  three pings. When the answer names a disguised address on another host than the tunnel
+  looked up (or refuses a lookup as stale), the tunnel looks the new host up at once and sends
+  it in one more call with reason "addresses"; it doesn't follow that call's answer up again.
+  Answer: `{"closed_sessions": n, "disguise_addrs_set": [city, ...], "errors": [...],
+  "disguises": {"<city>": "wss://..."}}`.
 - **Apps.** iPhone and Mac (SwiftUI, shared code in `apps/shared`), with Shield, the link
   state, connect-automatically except on trusted Wi-Fi, and setup by `kestrel1:` link or code.
   The iPhone app (packet-tunnel app extension) goes to TestFlight. The Mac app is a menu bar

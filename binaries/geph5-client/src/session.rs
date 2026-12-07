@@ -694,10 +694,12 @@ static RECONNECT: CtxField<Reconnect> = |_| Reconnect {
 
 /// For the apps on wake or a network change (`kestrel_network_changed`):
 /// closes every session (on a wake, only the ones that stop answering: a
-/// short sleep leaves calls, SSH and downloads alive on the same network;
-/// for "addresses", none: the tunnel is only handing over disguised
-/// addresses it just looked up), drops the retry backoff and early-death
-/// penalties, and (Kestrel) rechecks which exit is fastest. Returns the
+/// short sleep leaves calls, SSH and downloads alive on the same network),
+/// drops the retry backoff and early-death penalties, and (Kestrel)
+/// rechecks which exit is fastest. "addresses" only hands over disguised
+/// addresses the tunnel just looked up: it closes nothing and starts no
+/// exit race (which could move the device and close its sessions); it
+/// only ends the backoff, so a dial waiting for them goes now. Returns the
 /// sessions closed at once.
 pub(crate) fn reconnect(ctx: &AnyCtx<Config>, reason: &str) -> usize {
     let pool = ctx.get(SESSION_POOL);
@@ -713,7 +715,9 @@ pub(crate) fn reconnect(ctx: &AnyCtx<Config>, reason: &str) -> usize {
     let r = ctx.get(RECONNECT);
     r.epoch.fetch_add(1, Ordering::SeqCst);
     r.notify.notify_all();
-    crate::kestrel_exits::rerace_soon(ctx);
+    if reason != "addresses" {
+        crate::kestrel_exits::rerace_soon(ctx);
+    }
     tracing::info!(reason, closed, "reconnecting now");
     closed
 }
@@ -2523,6 +2527,10 @@ mod tests {
         assert_eq!(reconnect(&ctx, "addresses"), 0);
         assert!(s1.mux.is_alive());
         assert_eq!(ctx.get(RECONNECT).epoch.load(Ordering::SeqCst), before + 1);
+        // and no exit race, which could move the device and close sessions
+        assert!(!crate::kestrel_exits::rerace_asked(&ctx));
+        reconnect(&ctx, "wake");
+        assert!(crate::kestrel_exits::rerace_asked(&ctx), "the check above proves nothing");
     }
 
     #[tokio::test]

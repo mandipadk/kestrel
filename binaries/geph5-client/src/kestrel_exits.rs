@@ -342,6 +342,12 @@ pub fn rerace_soon(ctx: &AnyCtx<Config>) {
     ctx.get(RERACE).notify_all();
 }
 
+/// Whether a re-race has been asked for and not started yet.
+#[cfg(test)]
+pub(crate) fn rerace_asked(ctx: &AnyCtx<Config>) -> bool {
+    ctx.get(RERACE_ASKED).load(Ordering::SeqCst)
+}
+
 /// Kestrel: rechecks which exit is fastest every ~10 minutes, and soon after
 /// `rerace_soon`. Does nothing for other devices or a pinned exit.
 pub async fn rerace_loop(ctx: AnyCtx<Config>) {
