@@ -270,18 +270,47 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private func networkChanged(_ reason: String) {
         guard running else { return }
         let interface = physicalInterface
+        let lookedUp = Engine.disguiseURLs(exits: exits)
         let addrs = Engine.disguiseAddresses(exits: exits) { ScopedLookup.resolveAll($0, interface: interface) }
-        let urls = Engine.disguiseURLs(exits: exits).filter { addrs[$0.key] != nil }
+        let urls = lookedUp.filter { addrs[$0.key] != nil }
         let reply = Engine.networkChanged(reason: reason, disguiseAddrs: addrs, disguiseURLs: urls)
         let accepted = reply != nil
         // the engine learns exits and new disguised addresses from the exits'
-        // reports: look those up next time
+        // reports: follow its list
         if let disguises = reply?["disguises"] as? [String: String] {
             exits = Engine.exits(exits, withDisguises: disguises)
         }
         lastReset = (Date(), reason, accepted)
         log.info("\(reason, privacy: .public): disguised addresses for \(addrs.count) exits; engine reset \(accepted ? "done" : "not supported", privacy: .public)")
+        if let reply { lookUpNewDisguises(after: reply, lookedUp: lookedUp) }
         checkHealth()
+    }
+
+    /// The engine's answer named a disguised address on a host the tunnel
+    /// didn't look up (or refused a lookup as stale), so the engine has no
+    /// usable address for it: look those hosts up now and hand them over in
+    /// one more call that closes no sessions. That call's answer is only
+    /// followed (its list kept), never looked up again, so this can't loop.
+    /// On `queue`.
+    private func lookUpNewDisguises(after reply: [String: Any], lookedUp: [String: String]) {
+        let cities = Set(Engine.citiesToLookUpAgain(reply: reply, lookedUp: lookedUp).map { $0.lowercased() })
+        guard !cities.isEmpty else { return }
+        let changed = exits.filter { exit in
+            guard let city = exit["city"] as? String else { return false }
+            return cities.contains(city.lowercased())
+        }
+        let interface = physicalInterface
+        let addrs = Engine.disguiseAddresses(exits: changed) { ScopedLookup.resolveAll($0, interface: interface) }
+        guard !addrs.isEmpty else {
+            log.info("new disguised addresses for \(cities.count) exits did not resolve")
+            return
+        }
+        let urls = Engine.disguiseURLs(exits: changed).filter { addrs[$0.key] != nil }
+        let again = Engine.networkChanged(reason: Engine.addressesReason, disguiseAddrs: addrs, disguiseURLs: urls)
+        if let disguises = again?["disguises"] as? [String: String] {
+            exits = Engine.exits(exits, withDisguises: disguises)
+        }
+        log.info("looked up new disguised addresses for \(addrs.count) exits; engine \(again != nil ? "took them" : "did not answer", privacy: .public)")
     }
 
     /// The exit list in a prepared engine config.

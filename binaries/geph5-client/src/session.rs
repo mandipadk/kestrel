@@ -686,9 +686,11 @@ static RECONNECT: CtxField<Reconnect> = |_| Reconnect {
 
 /// For the apps on wake or a network change (`kestrel_network_changed`):
 /// closes every session (on a wake, only the ones that stop answering: a
-/// short sleep leaves calls, SSH and downloads alive on the same network),
-/// drops the retry backoff and early-death penalties, and (Kestrel)
-/// rechecks which exit is fastest. Returns the sessions closed at once.
+/// short sleep leaves calls, SSH and downloads alive on the same network;
+/// for "addresses", none: the tunnel is only handing over disguised
+/// addresses it just looked up), drops the retry backoff and early-death
+/// penalties, and (Kestrel) rechecks which exit is fastest. Returns the
+/// sessions closed at once.
 pub(crate) fn reconnect(ctx: &AnyCtx<Config>, reason: &str) -> usize {
     let pool = ctx.get(SESSION_POOL);
     let closed = match reason {
@@ -696,6 +698,7 @@ pub(crate) fn reconnect(ctx: &AnyCtx<Config>, reason: &str) -> usize {
             pool.probe_all_after_sleep();
             0
         }
+        "addresses" => 0,
         _ => pool.kill_where(|_| true, "reconnecting"),
     };
     ctx.get(EARLY_DEATHS).clear();
@@ -2335,6 +2338,18 @@ mod tests {
             .await
             .expect("the wait for a replacement was not bounded");
         assert!(res.is_err());
+    }
+
+    #[tokio::test]
+    async fn handing_over_addresses_closes_nothing_and_ends_the_backoff() {
+        let ctx = test_ctx();
+        let pool = ctx.get(SESSION_POOL);
+        let (s1, _p1) = dummy_session(1, [10; 32], Instant::now());
+        pool.insert(s1.clone());
+        let before = ctx.get(RECONNECT).epoch.load(Ordering::SeqCst);
+        assert_eq!(reconnect(&ctx, "addresses"), 0);
+        assert!(s1.mux.is_alive());
+        assert_eq!(ctx.get(RECONNECT).epoch.load(Ordering::SeqCst), before + 1);
     }
 
     #[tokio::test]

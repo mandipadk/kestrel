@@ -126,4 +126,26 @@ final class SettingsTests: XCTestCase {
         XCTAssertEqual(next[2]["city"] as? String, "Paris")
         XCTAssertEqual(Engine.disguiseURLs(exits: next).count, 3)
     }
+
+    func testANewDisguisedHostIsLookedUpAtOnce() {
+        let lookedUp = ["Chicago": "wss://edge.example.dev/a", "Frankfurt": "wss://fra.example.dev/b"]
+        // the same hosts (a new secret path on the same edge is no new host):
+        // nothing to look up
+        XCTAssertEqual(Engine.citiesToLookUpAgain(
+            reply: ["disguises": ["Chicago": "wss://edge.example.dev/new", "Frankfurt": "wss://fra.example.dev/b"],
+                    "errors": [String]()],
+            lookedUp: lookedUp), [])
+        // the engine moved Chicago to another edge and learnt Paris
+        XCTAssertEqual(Engine.citiesToLookUpAgain(
+            reply: ["disguises": ["chicago": "wss://other.example.dev/a", "Frankfurt": "wss://fra.example.dev/b",
+                                  "Paris": "wss://par.example.dev/c"]],
+            lookedUp: lookedUp), ["Paris", "chicago"])
+        // a lookup refused as stale is looked up again, once per city
+        XCTAssertEqual(Engine.citiesToLookUpAgain(
+            reply: ["disguises": ["Chicago": "wss://other.example.dev/a"],
+                    "errors": ["Chicago: looked up for another disguised address", "no exit in Rome"]],
+            lookedUp: lookedUp), ["Chicago"])
+        // an engine that says nothing about its disguises: nothing to do
+        XCTAssertEqual(Engine.citiesToLookUpAgain(reply: [:], lookedUp: lookedUp), [])
+    }
 }

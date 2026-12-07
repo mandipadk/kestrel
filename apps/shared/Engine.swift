@@ -214,6 +214,35 @@ enum Engine {
         return urls
     }
 
+    /// The reason for the one extra network-change call that only hands the
+    /// engine disguised addresses just looked up: it closes no sessions.
+    static let addressesReason = "addresses"
+
+    /// The cities whose disguised address to look up again at once, from the
+    /// engine's network-change answer: those whose address as the engine
+    /// knows it now (`disguises`) is on another host than the one the
+    /// tunnel looked up (`lookedUp`, by city; a city it didn't look up
+    /// counts), and those whose lookup it refused as stale.
+    static func citiesToLookUpAgain(reply: [String: Any], lookedUp: [String: String]) -> [String] {
+        func lookedUpURL(_ city: String) -> String? {
+            lookedUp.first { $0.key.caseInsensitiveCompare(city) == .orderedSame }?.value
+        }
+        var cities = Set<String>()
+        for (city, url) in reply["disguises"] as? [String: String] ?? [:] {
+            guard let now = hostAndPort(url) else { continue }
+            if let before = lookedUpURL(city).flatMap(hostAndPort), before == now { continue }
+            cities.insert(city)
+        }
+        let stale = ": looked up for another disguised address"
+        for error in reply["errors"] as? [String] ?? [] where error.hasSuffix(stale) {
+            let city = String(error.dropLast(stale.count))
+            if !city.isEmpty { cities.insert(city) }
+        }
+        // one entry per city, whatever the case
+        var seen = Set<String>()
+        return cities.sorted().filter { seen.insert($0.lowercased()).inserted }
+    }
+
     /// `exits` brought up to date with the disguised addresses the engine
     /// knows now (`disguises`, by city, from its network-change answer):
     /// a known city's address replaced, a new city added.
