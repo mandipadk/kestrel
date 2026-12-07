@@ -94,11 +94,35 @@ fn exit_list(ctx: &AnyCtx<Config>) -> Vec<KestrelExit> {
     if !learnt.is_empty() {
         return learnt.clone();
     }
+    configured_exits(ctx)
+}
+
+fn configured_exits(ctx: &AnyCtx<Config>) -> Vec<KestrelExit> {
     ctx.init()
         .kestrel_device
         .as_ref()
         .map(|d| d.exits.clone())
         .unwrap_or_default()
+}
+
+/// Changes the exit list under one lock, so changes made at the same time
+/// never undo each other. `change` gets the list as it is now and returns
+/// the new one (None leaves it as it is) and what to hand back.
+fn update_exit_list<R>(
+    ctx: &AnyCtx<Config>,
+    change: impl FnOnce(&[KestrelExit]) -> (Option<Vec<KestrelExit>>, R),
+) -> R {
+    let mut learnt = ctx.get(LEARNT).write().unwrap();
+    let current = if learnt.is_empty() {
+        configured_exits(ctx)
+    } else {
+        learnt.clone()
+    };
+    let (next, out) = change(&current);
+    if let Some(next) = next {
+        *learnt = next;
+    }
+    out
 }
 
 /// The exits this device may use, with their index in its exit list. None
@@ -183,19 +207,24 @@ pub fn learn(ctx: &AnyCtx<Config>, told: &serde_json::Value) {
     let Ok(told) = serde_json::from_value::<Vec<KestrelExit>>(told.clone()) else {
         return;
     };
-    let current = exit_list(ctx);
+    let (moves, change) = update_exit_list(ctx, |current| {
+        let moves = reported_moves(current, &told);
+        let next = merged(current, &told);
+        let change = next.clone().map(|next| (current.to_vec(), next));
+        (next, (moves, change))
+    });
     // A known exit (same key) reported at another address: keep it as that
     // exit's other address, dialled when the one we have doesn't answer
     // (and kept once it does). The list came through our own tunnel from
     // one of our exits, and the key still has to answer there.
-    for (pubkey, endpoint) in reported_moves(&current, &told) {
+    for (pubkey, endpoint) in moves {
         let mut alternates = ctx.get(ALTERNATE_ENDPOINT).write().unwrap();
         if alternates.get(&pubkey) != Some(&endpoint) {
             tracing::info!(endpoint = endpoint.as_str(), "an exit reported another address");
             alternates.insert(pubkey, endpoint);
         }
     }
-    let Some(next) = merged(&current, &told) else {
+    let Some((current, next)) = change else {
         return;
     };
     let added = next.len() > current.len();
@@ -203,7 +232,6 @@ pub fn learn(ctx: &AnyCtx<Config>, told: &serde_json::Value) {
         exits = debug(next.iter().map(|e| e.city.as_str()).collect::<Vec<_>>()),
         "learnt the owner's exits"
     );
-    *ctx.get(LEARNT).write().unwrap() = next.clone();
     // Always disguised, but on a direct link because no disguised address was
     // known: now that the exit in use has one, start the sessions over so
     // they are dialled through it.
@@ -240,13 +268,14 @@ pub fn set_disguise_addrs(
     addrs: &std::collections::BTreeMap<String, Vec<String>>,
     looked_up: &std::collections::BTreeMap<String, String>,
 ) -> (Vec<String>, Vec<String>) {
-    let list = exit_list(ctx);
-    let (next, set, errors) = with_disguise_addrs(&list, addrs, looked_up);
-    if next != list {
+    update_exit_list(ctx, |list| {
+        let (next, set, errors) = with_disguise_addrs(list, addrs, looked_up);
+        if next == list {
+            return (None, (set, errors));
+        }
         tracing::info!(cities = debug(&set), "took new disguised addresses");
-        *ctx.get(LEARNT).write().unwrap() = next;
-    }
-    (set, errors)
+        (Some(next), (set, errors))
+    })
 }
 
 /// Each exit's disguised address as the engine knows it now (by city), for
@@ -528,11 +557,13 @@ async fn dial_link_or_alternate(
             endpoint = alternate.as_str(),
             "the exit answered at the address it reported: using that"
         );
-        let mut list = exit_list(ctx);
-        for e in list.iter_mut().filter(|e| e.pubkey.eq_ignore_ascii_case(&key)) {
-            e.endpoint = alternate.clone();
-        }
-        *ctx.get(LEARNT).write().unwrap() = list;
+        update_exit_list(ctx, |list| {
+            let mut list = list.to_vec();
+            for e in list.iter_mut().filter(|e| e.pubkey.eq_ignore_ascii_case(&key)) {
+                e.endpoint = alternate.clone();
+            }
+            (Some(list), ())
+        });
         ctx.get(ALTERNATE_ENDPOINT)
             .write()
             .unwrap()
@@ -828,5 +859,75 @@ mod tests {
         let mut no_city = exit("", 'e');
         no_city.city.clear();
         assert!(merged(&[exit("Frankfurt", 'a')], &[bad_key, no_port, short_key, no_city]).is_none());
+    }
+
+    /// A device with these exits and no broker.
+    fn device_ctx(exits: Vec<KestrelExit>) -> AnyCtx<Config> {
+        let mut cfg: Config = serde_json::from_value(serde_json::json!({
+            "exit_constraint": "auto", "dry_run": true, "cache": ":memory:"
+        }))
+        .unwrap();
+        cfg.broker = None;
+        cfg.kestrel_device = Some(geph5_misc_rpc::kestrel::KestrelDevice {
+            name: "test".into(),
+            secret: "11".repeat(32),
+            stealth: true,
+            vpn_mtu: None,
+            classical_handshake: false,
+            exits,
+            exit_choice: None,
+            link: None,
+        });
+        AnyCtx::new(cfg)
+    }
+
+    #[test]
+    fn exit_list_changes_at_the_same_time_all_stick() {
+        const KEYS: &str = "01234567";
+        for round in 0..50 {
+            let cities: Vec<String> = (0..4).map(|i| format!("Known{i}")).collect();
+            let known: Vec<KestrelExit> = cities
+                .iter()
+                .zip(KEYS.chars())
+                .map(|(c, k)| exit(c, k))
+                .collect();
+            let ctx = device_ctx(known);
+            let start = Arc::new(std::sync::Barrier::new(8));
+            let mut threads = vec![];
+            // four threads each set one exit's looked-up addresses...
+            for (i, city) in cities.iter().enumerate() {
+                let (ctx, start, city) = (ctx.clone(), start.clone(), city.clone());
+                threads.push(std::thread::spawn(move || {
+                    let addrs = std::collections::BTreeMap::from([(
+                        city,
+                        vec![format!("192.0.2.{}:443", i + 1)],
+                    )]);
+                    start.wait();
+                    set_disguise_addrs(&ctx, &addrs, &Default::default());
+                }));
+            }
+            // ...while four reports each bring a new exit
+            for (i, key) in KEYS.chars().skip(4).enumerate() {
+                let (ctx, start) = (ctx.clone(), start.clone());
+                threads.push(std::thread::spawn(move || {
+                    let told = serde_json::to_value(vec![exit(&format!("New{i}"), key)]).unwrap();
+                    start.wait();
+                    learn(&ctx, &told);
+                }));
+            }
+            for t in threads {
+                t.join().unwrap();
+            }
+            let list = exit_list(&ctx);
+            assert_eq!(list.len(), 8, "round {round}: an exit learnt was lost: {list:?}");
+            for (i, city) in cities.iter().enumerate() {
+                let e = list.iter().find(|e| &e.city == city).unwrap();
+                assert_eq!(
+                    e.disguise_addrs,
+                    [format!("192.0.2.{}:443", i + 1)],
+                    "round {round}: {city}'s addresses were lost"
+                );
+            }
+        }
     }
 }
