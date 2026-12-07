@@ -62,6 +62,13 @@ const TUNNEL_OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 /// When a stream open times out, how long the session's peer gets to show it
 /// is still there before the whole session counts as dead.
 const OPEN_TIMEOUT_PROBE: Duration = Duration::from_secs(10);
+/// After a wake, how long each session's peer gets to answer, across
+/// `WAKE_PROBE_PINGS` pings, before the session counts as dead: a phone back
+/// on cellular or Wi-Fi rejoining can take several seconds to pass traffic,
+/// and the sessions (calls, SSH) are what a wake is meant to keep. New
+/// connections don't wait on it while another session answers.
+const WAKE_PROBE_WITHIN: Duration = Duration::from_secs(12);
+const WAKE_PROBE_PINGS: u32 = 3;
 const MIN_QUALITY_SCORE_MS: f64 = 10.0;
 const DEFAULT_QUALITY_SCORE_MS: f64 = 100.0;
 
@@ -652,12 +659,13 @@ impl SessionPool {
 
 impl SessionPool {
     /// After a sleep: checks every session is still answering; one that
-    /// doesn't closes. Every session gets a ping, however recently it was
-    /// heard: on Apple devices the clock stops while the device sleeps, so
-    /// the last packet before the sleep can look moments old.
+    /// doesn't within `WAKE_PROBE_WITHIN` closes. Every session gets pinged,
+    /// however recently it was heard: on Apple devices the clock stops
+    /// while the device sleeps, so the last packet before the sleep can look
+    /// moments old.
     fn probe_all_after_sleep(&self) {
         for s in self.inner.lock().sessions.iter() {
-            s.mux.probe_now(crate::kestrel_exits::PING_TIMEOUT);
+            s.mux.probe_after_sleep(WAKE_PROBE_WITHIN, WAKE_PROBE_PINGS);
         }
     }
 
@@ -2301,9 +2309,8 @@ mod tests {
         manager.await.unwrap();
         assert!(!dead1.mux.is_alive() && !dead2.mux.is_alive());
         assert_eq!(replacement.uses.count(), 1, "the connection is not on the replacement");
-        // the probe's few seconds plus the replacement, well inside the open
-        // timeout
-        assert!(took < crate::kestrel_exits::PING_TIMEOUT * 3, "took {took:?}");
+        // the wake probe's time plus the replacement, inside the open timeout
+        assert!(took < WAKE_PROBE_WITHIN + Duration::from_secs(5), "took {took:?}");
         drop(conn);
     }
 
@@ -2338,6 +2345,93 @@ mod tests {
             .await
             .expect("the wait for a replacement was not bounded");
         assert!(res.is_err());
+    }
+
+    /// A session whose link to its exit can be held up: while `hold` is in
+    /// the future, everything either way arrives only then (late, not lost).
+    /// A Kestrel exit-list session, so new streams on it check the exit
+    /// answers, as on a device.
+    fn session_over_slow_link(
+        id: u64,
+        hold: Arc<Mutex<Instant>>,
+    ) -> (Arc<ConnectedSession>, PicoMux) {
+        async fn forward(
+            mut from: tokio::io::DuplexStream,
+            mut to: tokio::io::DuplexStream,
+            hold: Arc<Mutex<Instant>>,
+        ) {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut buf = vec![0u8; 16384];
+            loop {
+                let n = match from.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                let until = *hold.lock();
+                if until > Instant::now() {
+                    tokio::time::sleep_until(until.into()).await;
+                }
+                if to.write_all(&buf[..n]).await.is_err() {
+                    break;
+                }
+            }
+        }
+        let (a_write, x_read) = tokio::io::duplex(1 << 16);
+        let (y_write, b_read) = tokio::io::duplex(1 << 16);
+        let (b_write, z_read) = tokio::io::duplex(1 << 16);
+        let (w_write, a_read) = tokio::io::duplex(1 << 16);
+        tokio::spawn(forward(x_read, y_write, hold.clone()));
+        tokio::spawn(forward(z_read, w_write, hold));
+        let (s, _unused_peer) = dummy_session(id, [12; 32], Instant::now());
+        let s = Arc::new(ConnectedSession {
+            mux: Arc::new(PicoMux::new(a_read, a_write)),
+            id: s.id,
+            exit_pubkey: s.exit_pubkey,
+            exit_label: s.exit_label.clone(),
+            bridge_addr: s.bridge_addr,
+            connected_info: s.connected_info.clone(),
+            connected_at: s.connected_at,
+            accounting: s.accounting.clone(),
+            uses: Arc::new(SessionUseCounter::new()),
+            pending_opens: AtomicUsize::new(0),
+            latency: Mutex::new(LatencyTracker::default()),
+            state: Mutex::new(SessionState::Active),
+            retire_notify: async_event::Event::new(),
+            kestrel_exit: Some((0, Arc::new(AtomicUsize::new(0)))),
+        });
+        (s, PicoMux::new(b_read, b_write))
+    }
+
+    #[tokio::test]
+    async fn a_wake_on_a_link_slow_to_come_back_keeps_its_sessions() {
+        let ctx = test_ctx();
+        let pool = ctx.get(SESSION_POOL);
+        let hold = Arc::new(Mutex::new(Instant::now()));
+        let (s1, peer) = session_over_slow_link(1, hold.clone());
+        let _exit = answer_opens(peer);
+        pool.insert(s1.clone());
+        let _driver = tokio::spawn(drive_session(ctx.clone(), s1.clone()));
+        // a long-lived stream (an SSH session, a call) from before the sleep
+        let _ssh = open_conn(&ctx, "tcp", "example.com:22")
+            .await
+            .expect("the session did not work before the sleep");
+
+        // the device wakes; for 5 s everything on the link comes late
+        *hold.lock() = Instant::now() + Duration::from_secs(5);
+        let woke = Instant::now();
+        reconnect(&ctx, "wake");
+        // a connection opened at once (with its own quick check of the exit)
+        // waits for the link and gets through on the same session
+        let _conn = open_conn(&ctx, "tcp", "example.com:443")
+            .await
+            .expect("a connection right after the wake failed on a slow link");
+        assert!(woke.elapsed() >= Duration::from_secs(4), "the link was not held up");
+        assert_eq!(s1.uses.count(), 2);
+        // past the wake probe's whole time: the session is still there
+        tokio::time::sleep((WAKE_PROBE_WITHIN + Duration::from_secs(1)).saturating_sub(woke.elapsed()))
+            .await;
+        assert!(s1.mux.is_alive(), "a slow link after a wake lost its session");
+        assert!(pool.select_session(None, false).is_some_and(|(s, _)| s.id == 1));
     }
 
     #[tokio::test]

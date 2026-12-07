@@ -9,22 +9,30 @@
 # relay. The relay can cut every connection through it without a word:
 # nothing more is forwarded and nothing is closed, as when a sleep loses a
 # session (the network's or the exit's state for it is gone). Connections
-# made after the cut get through as usual. The device is told "wake" through
+# made after the cut get through as usual. It can also hold everything for
+# $HOLD seconds (5 by default) and then deliver it, as a slow network does
+# for a while after a wake. The device is told "wake" through
 # its control method, as the apps do, right after the cut, while the last
 # packet it heard is moments old.
 #   1. a wake while every session still answers: connections opened at once
 #      all succeed, and no session is closed;
-#   2. every session cut, then a wake: connections opened at once all succeed
+#   2. a wake on a link that holds everything for $HOLD seconds: connections
+#      opened at once all succeed, and no session is closed;
+#   3. every session cut, then a wake: connections opened at once all succeed
 #      (on a new session), none fails.
 # --expect-fail: a control run with an engine from before the fix, which must
-# fail check 2. Exits non-zero if any check fails.
+# fail check 3. --expect-fail-slow: a control run with an engine whose wake
+# probe gives up too soon, which must close sessions in check 2.
+# Exits non-zero if any check fails.
 set -uo pipefail
 
-BIN=${1:?usage: wake-test.sh <bin-dir> [--expect-fail]}
+BIN=${1:?usage: wake-test.sh <bin-dir> [--expect-fail|--expect-fail-slow]}
 CONTROL=${2:-}
 CLIENT=$BIN/geph5-client
 CTL=$BIN/kestrelctl
 CONNS=${CONNS:-6}
+HOLD=${HOLD:-5}
+WAKE_PROBE_WITHIN=12  # session.rs
 
 PASS=0
 FAIL=0
@@ -87,17 +95,23 @@ EOF
 "$BIN/geph5-exit" --config "$WORK/exit.yaml" > "$WORK/exit.log" 2>&1 &
 PIDS+=($!)
 
-# the relay: SIGUSR1 cuts every connection through it so far, silently
-python3 - "$RELAY" "127.0.0.1:$PORT" > "$WORK/relay.log" 2>&1 <<'PY' &
-import signal, socket, sys, threading
+# the relay: SIGUSR1 cuts every connection through it so far, silently;
+# SIGUSR2 holds everything for $HOLD seconds, then delivers it
+python3 - "$RELAY" "127.0.0.1:$PORT" "$HOLD" > "$WORK/relay.log" 2>&1 <<'PY' &
+import signal, socket, sys, threading, time
 lp = int(sys.argv[1]); host, port = sys.argv[2].rsplit(":", 1)
+hold_for = float(sys.argv[3])
 lock = threading.Lock()
 live = []
+held_until = [0.0]
 class Link:
     cut = False
 def pump(a, b, link):
     try:
         while (d := a.recv(65536)):
+            wait = held_until[0] - time.monotonic()
+            if wait > 0:
+                time.sleep(wait)
             if not link.cut:
                 b.sendall(d)
     except OSError:
@@ -112,7 +126,11 @@ def cut(*_):
             link.cut = True
         print(f"cut {len(live)} connections", flush=True)
         live.clear()
+def hold(*_):
+    held_until[0] = time.monotonic() + hold_for
+    print(f"holding everything for {hold_for:g}s", flush=True)
 signal.signal(signal.SIGUSR1, cut)
+signal.signal(signal.SIGUSR2, hold)
 srv = socket.socket(); srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 srv.bind(("127.0.0.1", lp)); srv.listen(64)
 while True:
@@ -161,7 +179,31 @@ n=$(burst live)
 sleep 5
 [[ $(died) == "$before_died" ]] && ok "no session was closed" || bad "$(( $(died) - before_died )) sessions closed after a wake while they answered"
 
-# 2. every session cut during the "sleep", then a wake at once, while the
+# 2. a wake, and the link holds everything for $HOLD seconds, as a slow
+# network does just after a wake: the sessions are slow, not gone
+before_died=$(died)
+before_conn=$(connected)
+through "$SOCKS" https://1.1.1.1/cdn-cgi/trace 10 >/dev/null 2>&1
+kill -USR2 "$RELAY_PID"
+reply=$(rpc kestrel_network_changed '[{"reason": "wake"}]')
+start=$(date +%s.%N)
+n=$(burst slow)
+took=$(python3 -c "print(round($(date +%s.%N) - $start, 1))")
+echo "  ..    relay: $(tail -1 "$WORK/relay.log"); engine: $reply"
+# the wake probe has until WAKE_PROBE_WITHIN to hear back; wait it out
+sleep $(( WAKE_PROBE_WITHIN + 3 ))
+closed=$(( $(died) - before_died ))
+if [[ $CONTROL == --expect-fail-slow ]]; then
+  (( closed > 0 )) && ok "control: an engine whose wake probe gives up too soon closed $closed sessions on a link slow for ${HOLD}s" \
+    || bad "control: an engine whose wake probe gives up too soon kept every session"
+else
+  [[ $n == "$CONNS" ]] && ok "wake, link slow for ${HOLD}s: $n/$CONNS connections opened at once succeed (all done in ${took}s)" \
+    || bad "wake, link slow for ${HOLD}s: only $n/$CONNS connections succeed ($(cat "$WORK"/burst-slow-*.err 2>/dev/null | sort | uniq -c | head -3 | tr '\n' ' '))"
+  (( closed == 0 )) && ok "no session was closed ($(( $(connected) - before_conn )) new dialled)" \
+    || bad "$closed sessions closed after a wake on a link slow for ${HOLD}s"
+fi
+
+# 3. every session cut during the "sleep", then a wake at once, while the
 # last packet heard is moments old
 before_conn=$(connected)
 through "$SOCKS" https://1.1.1.1/cdn-cgi/trace 10 >/dev/null 2>&1

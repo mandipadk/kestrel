@@ -132,24 +132,50 @@ const PROBE_FRESH: Duration = Duration::from_millis(500);
 /// A request to check the peer is there.
 #[derive(Clone, Copy, Debug)]
 struct ProbeReq {
+    /// How long the peer has to answer, across all the pings.
     timeout: Duration,
-    /// Ping even if the peer was heard within `PROBE_FRESH`.
-    always: bool,
+    /// How many pings that time is spread over (sent again while unanswered).
+    pings: u32,
+    /// After a sleep: ping even if the peer was heard within `PROBE_FRESH`,
+    /// and until `timeout` has passed, no other probe can declare the peer
+    /// gone sooner.
+    after_sleep: bool,
 }
 
 impl ProbeReq {
-    /// Merges probes in flight: the shortest timeout, and a ping if any of
-    /// them wants one regardless.
+    /// Merges probes in flight: an after-sleep probe keeps its own (longer)
+    /// time; otherwise the shortest timeout.
     fn merge(self, other: Self) -> Self {
-        Self {
-            timeout: self.timeout.min(other.timeout),
-            always: self.always || other.always,
+        match (self.after_sleep, other.after_sleep) {
+            (true, true) => {
+                if self.timeout >= other.timeout {
+                    self
+                } else {
+                    other
+                }
+            }
+            (true, false) => self,
+            (false, true) => other,
+            (false, false) => {
+                if self.timeout <= other.timeout {
+                    self
+                } else {
+                    other
+                }
+            }
         }
     }
 
     /// Whether this probe needs a ping, the peer having been quiet `quiet`.
     fn wants_ping(self, quiet: Duration) -> bool {
-        self.always || quiet >= PROBE_FRESH
+        self.after_sleep || quiet >= PROBE_FRESH
+    }
+
+    /// How long each ping waits before the next goes out (stretched to a
+    /// few measured round trips on a slow link).
+    fn per_ping(self, stats: Option<PingStats>) -> Duration {
+        let pings = self.pings.max(1);
+        probe_timeout(self.timeout / pings, stats)
     }
 }
 
@@ -281,18 +307,24 @@ impl PicoMux {
     pub fn probe(&self, timeout: Duration) {
         let _ = self.send_probe.try_send(ProbeReq {
             timeout,
-            always: false,
+            pings: 1,
+            after_sleep: false,
         });
     }
 
-    /// Like [`probe`](Self::probe), but always sends a ping, however
-    /// recently the peer was heard. For after a sleep: on some systems the
-    /// monotonic clock stops while the device sleeps, so the last thing
-    /// heard before it can look moments old.
-    pub fn probe_now(&self, timeout: Duration) {
+    /// The check for after a sleep: always pings, however recently the peer
+    /// was heard (on some systems the monotonic clock stops while the device
+    /// sleeps, so the last thing heard before it can look moments old), and
+    /// sends the ping again while unanswered, `pings` times in all across
+    /// `within`. The mux dies only if nothing at all comes from the peer in
+    /// that time; until then no other probe can kill it sooner, so a link
+    /// still waking up (a phone back on cellular, Wi-Fi rejoining) keeps its
+    /// sessions. Returns at once.
+    pub fn probe_after_sleep(&self, within: Duration, pings: u32) {
         let _ = self.send_probe.try_send(ProbeReq {
-            timeout,
-            always: true,
+            timeout: within,
+            pings: pings.max(1),
+            after_sleep: true,
         });
     }
 
@@ -564,6 +596,8 @@ async fn picomux_inner(
                 }
             };
             let event = (tick, config, probe).race().await;
+            // after a sleep: how long the peer is sure to get
+            let mut patience: Option<Duration> = None;
             let (mut timeout, allowed_misses) = match event {
                 Event::Config(mut info) => {
                     while let Ok(newer) = recv_liveness.try_recv() {
@@ -583,7 +617,11 @@ async fn picomux_inner(
                     if !requested.wants_ping(rx_clock.quiet_for()) {
                         continue;
                     }
-                    (probe_timeout(requested.timeout, *ping_stats.lock()), 1)
+                    let per = requested.per_ping(*ping_stats.lock());
+                    if requested.after_sleep {
+                        patience = Some(per * requested.pings);
+                    }
+                    (per, requested.pings.max(1))
                 }
             };
             let ping_body: Bytes = serde_json::to_vec(&PingInfo {
@@ -612,6 +650,9 @@ async fn picomux_inner(
             // moment forward.
             let mut resend_at = start + timeout;
             let mut dead_at = start + timeout * allowed_misses;
+            // no probe may bring the moment the mux dies before this
+            let mut floor: Option<Instant> = patience.map(|p| start + p);
+            let no_sooner = |at: Instant, floor: Option<Instant>| floor.map_or(at, |f| at.max(f));
             let mut resent = false;
             send_ping();
             loop {
@@ -655,8 +696,10 @@ async fn picomux_inner(
                         timeout = info.timeout;
                         let now = Instant::now();
                         resend_at = now + timeout;
-                        dead_at = dead_at
-                            .min(now + timeout * misses.load(Ordering::Relaxed).max(1));
+                        dead_at = no_sooner(
+                            dead_at.min(now + timeout * misses.load(Ordering::Relaxed).max(1)),
+                            floor,
+                        );
                         send_ping();
                         resent = true;
                     }
@@ -675,9 +718,20 @@ async fn picomux_inner(
                         if requested.wants_ping(rx_clock.quiet_for()) {
                             // only what comes after the probe proves the
                             // peer is there now: send a fresh ping for it
-                            let by = Instant::now()
-                                + probe_timeout(requested.timeout, *ping_stats.lock());
-                            dead_at = dead_at.min(by);
+                            let now = Instant::now();
+                            let per = requested.per_ping(*ping_stats.lock());
+                            let by = now + per * requested.pings.max(1);
+                            if requested.after_sleep {
+                                // the link gets its time after a sleep,
+                                // sooner or later than the ping out now
+                                // would have had
+                                floor = Some(floor.map_or(by, |f| f.max(by)));
+                                dead_at = by;
+                                timeout = timeout.min(per);
+                                resend_at = now + per;
+                            } else {
+                                dead_at = dead_at.min(no_sooner(by, floor));
+                            }
                             heard_before = rx_clock.mark();
                             send_ping();
                             resent = true;
@@ -1170,64 +1224,107 @@ mod tests {
         })
     }
 
-    /// A peer that answers pings while `answer` is set and otherwise only
-    /// reads what the mux sends.
+    /// A peer that answers pings while `answer` is set, each pong `delay_ms`
+    /// late (a link still waking up), and otherwise only reads what the mux
+    /// sends.
     fn answering_peer(
         mut peer_read: tokio::io::DuplexStream,
         peer_write: Arc<futures_util::lock::Mutex<tokio::io::DuplexStream>>,
         answer: Arc<AtomicBool>,
+        delay_ms: Arc<AtomicU64>,
+        pings: Arc<AtomicU64>,
     ) -> Task<()> {
         spawn(async move {
             while let Ok(frame) = Frame::read(&mut peer_read).await {
-                if frame.header.command == CMD_PING && answer.load(Ordering::SeqCst) {
-                    let pong = Frame::new_empty(0, CMD_PONG).bytes();
-                    if peer_write.lock().await.write_all(&pong).await.is_err() {
-                        break;
-                    }
+                if frame.header.command != CMD_PING {
+                    continue;
                 }
+                pings.fetch_add(1, Ordering::Relaxed);
+                if !answer.load(Ordering::SeqCst) {
+                    continue;
+                }
+                let delay = Duration::from_millis(delay_ms.load(Ordering::SeqCst));
+                let peer_write = peer_write.clone();
+                spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    let pong = Frame::new_empty(0, CMD_PONG).bytes();
+                    let _ = peer_write.lock().await.write_all(&pong).await;
+                })
+                .detach();
             }
         })
     }
 
-    #[test]
-    fn probe_now_pings_a_peer_heard_moments_ago() {
-        block_on(async move {
-            let (mut mux, peer_read, peer_write) = raw_peer();
-            mux.set_liveness(LivenessConfig {
-                ping_interval: Duration::from_secs(1800),
-                timeout: Duration::from_secs(30),
-            });
-            let peer_write = Arc::new(futures_util::lock::Mutex::new(peer_write));
-            let answer = Arc::new(AtomicBool::new(true));
-            let _peer = answering_peer(peer_read, peer_write.clone(), answer.clone());
-            // the opening ping is answered; then the peer goes silent (the
-            // device slept and the exit forgot it)
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            assert!(mux.ping_stats().is_some(), "the opening ping was not answered");
-            answer.store(false, Ordering::SeqCst);
+    struct Peer {
+        mux: PicoMux,
+        write: Arc<futures_util::lock::Mutex<tokio::io::DuplexStream>>,
+        answer: Arc<AtomicBool>,
+        delay_ms: Arc<AtomicU64>,
+        pings: Arc<AtomicU64>,
+        _task: Task<()>,
+    }
+
+    /// A mux whose peer answers its pings, rarely pinged on its own; the
+    /// opening pings are answered by the time this returns.
+    async fn answered_mux() -> Peer {
+        let (mut mux, peer_read, peer_write) = raw_peer();
+        mux.set_liveness(LivenessConfig {
+            ping_interval: Duration::from_secs(1800),
+            timeout: Duration::from_secs(30),
+        });
+        let write = Arc::new(futures_util::lock::Mutex::new(peer_write));
+        let answer = Arc::new(AtomicBool::new(true));
+        let delay_ms = Arc::new(AtomicU64::new(0));
+        let pings = Arc::new(AtomicU64::new(0));
+        let task = answering_peer(peer_read, write.clone(), answer.clone(), delay_ms.clone(), pings.clone());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(mux.ping_stats().is_some(), "the opening ping was not answered");
+        Peer {
+            mux,
+            write,
+            answer,
+            delay_ms,
+            pings,
+            _task: task,
+        }
+    }
+
+    impl Peer {
+        async fn say_something(&self) {
             let nop = Frame::new_empty(0, CMD_NOP).bytes();
+            self.write.lock().await.write_all(&nop).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    #[test]
+    fn a_probe_after_sleep_pings_a_peer_heard_moments_ago() {
+        block_on(async move {
+            let peer = answered_mux().await;
+            // the peer goes silent (the device slept and the exit forgot it)
+            peer.answer.store(false, Ordering::SeqCst);
 
             // heard just now: a plain probe trusts that and sends nothing
-            peer_write.lock().await.write_all(&nop).await.unwrap();
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            mux.probe(Duration::from_millis(300));
+            peer.say_something().await;
+            peer.mux.probe(Duration::from_millis(300));
             tokio::time::sleep(Duration::from_millis(800)).await;
-            assert!(mux.is_alive(), "a plain probe pinged a peer heard moments ago");
+            assert!(peer.mux.is_alive(), "a plain probe pinged a peer heard moments ago");
 
-            // probe_now pings anyway, and the silent peer is found dead
-            peer_write.lock().await.write_all(&nop).await.unwrap();
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            mux.probe_now(Duration::from_millis(300));
-            mux.wait_until_dead()
+            // the after-sleep probe pings anyway, and the silent peer is
+            // found dead
+            peer.say_something().await;
+            peer.mux.probe_after_sleep(Duration::from_millis(300), 1);
+            peer.mux
+                .wait_until_dead()
                 .timeout(Duration::from_secs(3))
                 .await
-                .expect("probe_now trusted a peer heard moments ago")
+                .expect("the after-sleep probe trusted a peer heard moments ago")
                 .unwrap_err();
         })
     }
 
     #[test]
-    fn probe_now_during_a_ping_pings_a_peer_heard_moments_ago() {
+    fn a_probe_after_sleep_during_a_ping_pings_a_peer_heard_moments_ago() {
         block_on(async move {
             let (mut mux, peer_read, mut peer_write) = raw_peer();
             mux.set_liveness(LivenessConfig {
@@ -1242,21 +1339,68 @@ mod tests {
                 .await
                 .unwrap();
             tokio::time::sleep(Duration::from_millis(50)).await;
-            mux.probe_now(Duration::from_millis(300));
+            mux.probe_after_sleep(Duration::from_millis(300), 1);
             mux.wait_until_dead()
                 .timeout(Duration::from_secs(3))
                 .await
-                .expect("probe_now during a ping trusted a peer heard moments ago")
+                .expect("the after-sleep probe during a ping trusted a peer heard moments ago")
                 .unwrap_err();
         })
     }
 
     #[test]
-    fn probe_now_leaves_a_live_peer_alone() {
+    fn a_probe_after_sleep_waits_out_a_slow_link() {
+        block_on(async move {
+            let peer = answered_mux().await;
+            // after the wake, everything the peer sends comes 1.5 s late
+            peer.delay_ms.store(1500, Ordering::SeqCst);
+            peer.say_something().await;
+            peer.mux.probe_after_sleep(Duration::from_millis(2400), 3);
+            // a new connection's own quick check meanwhile must not cut the
+            // patience short
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            peer.mux.probe(Duration::from_millis(300));
+            tokio::time::sleep(Duration::from_millis(3000)).await;
+            assert!(peer.mux.is_alive(), "a slow link after a sleep was taken for dead");
+            // and the same during a ping already out
+            peer.say_something().await;
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            peer.mux.probe(Duration::from_secs(20));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            peer.mux.probe_after_sleep(Duration::from_millis(2400), 3);
+            peer.mux.probe(Duration::from_millis(300));
+            tokio::time::sleep(Duration::from_millis(3000)).await;
+            assert!(peer.mux.is_alive(), "a slow link during a ping was taken for dead");
+        })
+    }
+
+    #[test]
+    fn a_probe_after_sleep_pings_again_and_gives_up_in_its_time() {
+        block_on(async move {
+            let peer = answered_mux().await;
+            peer.answer.store(false, Ordering::SeqCst);
+            let before = peer.pings.load(Ordering::Relaxed);
+            let start = Instant::now();
+            peer.mux.probe_after_sleep(Duration::from_millis(1200), 3);
+            peer.mux
+                .wait_until_dead()
+                .timeout(Duration::from_secs(5))
+                .await
+                .expect("a silent peer outlived the after-sleep probe")
+                .unwrap_err();
+            let took = start.elapsed();
+            assert!(took >= Duration::from_millis(1100), "gave up early: {took:?}");
+            let sent = peer.pings.load(Ordering::Relaxed) - before;
+            assert!(sent >= 3, "{sent} pings sent");
+        })
+    }
+
+    #[test]
+    fn a_probe_after_sleep_leaves_a_live_peer_alone() {
         block_on(async move {
             let (a, b) = setup_picomux_pair().await;
             tokio::time::sleep(Duration::from_millis(100)).await;
-            a.probe_now(Duration::from_millis(300));
+            a.probe_after_sleep(Duration::from_millis(300), 1);
             tokio::time::sleep(Duration::from_millis(700)).await;
             assert!(a.is_alive() && b.is_alive());
         })
