@@ -27,7 +27,8 @@ on:
       - .github/workflows/apple.yml
 
 concurrency:
-  group: apple
+  # one run per branch: a run on another branch never cancels a publish
+  group: apple-${{ github.ref }}
   cancel-in-progress: true
 
 env:
