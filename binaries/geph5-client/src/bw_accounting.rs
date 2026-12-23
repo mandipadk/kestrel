@@ -55,7 +55,7 @@ impl BwAccountant {
 #[tracing::instrument(skip_all)]
 pub async fn bw_accounting_client_loop(
     ctx: AnyCtx<Config>,
-    stream: picomux::Stream,
+    stream: kestrel_braid::MuxStream,
     accounting: std::sync::Arc<BwAccountant>,
 ) -> anyhow::Result<()> {
     tracing::debug!("starting bandwidth accounting");

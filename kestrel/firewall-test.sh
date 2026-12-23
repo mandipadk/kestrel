@@ -24,7 +24,7 @@ RULES='-P INPUT ACCEPT
 -A INPUT -i tailscale0 -p tcp -m tcp --dport 7681 -j ACCEPT
 -A INPUT -j REJECT --reject-with icmp-host-prohibited
 -A KESTREL-IN -i lo -j ACCEPT
--A KESTREL-IN -p tcp -m tcp --dport 443 -m hashlimit --hashlimit-above 20/minute --hashlimit-burst 40 --hashlimit-mode srcip --hashlimit-name kestrel_new -j DROP
+-A KESTREL-IN -p tcp -m tcp --dport 443 -m hashlimit --hashlimit-above 40/second --hashlimit-burst 120 --hashlimit-mode srcip --hashlimit-name kestrel_new -j DROP
 -A KESTREL-IN -p tcp -m tcp --dport 443 -j ACCEPT
 -A MAGPIE-IN -p tcp -m tcp --dport 22000 -m hashlimit --hashlimit-above 30/minute --hashlimit-mode srcip --hashlimit-name magpie -j DROP
 -A MAGPIE-IN -j ACCEPT

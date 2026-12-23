@@ -11,6 +11,7 @@ use geph5_misc_rpc::{
 };
 use mizaru2::{ClientToken, UnblindedSignature};
 use moka::future::Cache;
+use kestrel_braid::MuxStream;
 use picomux::{LivenessConfig, PicoMux};
 
 use sillad::{EitherPipe, Pipe, listener::Listener, tcp::TcpListener};
@@ -185,6 +186,15 @@ async fn handle_client(mut client: impl Pipe) -> anyhow::Result<()> {
         // a silent or slow peer gets no more than a few seconds
         match tokio::time::timeout(Duration::from_secs(10), read_prepend_length(&mut client)).await
         {
+            // another connection for a session this device already has
+            Ok(Ok(raw))
+                if let Some(ticket) = kestrel_braid::ticket::Ticket::open(
+                    &raw,
+                    SIGNING_SECRET.verifying_key().as_bytes(),
+                ) =>
+            {
+                return crate::kestrel::links::join(client, ticket, remote_ip).await;
+            }
             Ok(Ok(raw)) => match stdcode::deserialize(&raw) {
                 Ok(hello) => hello,
                 // junk in a hello counts against the address like a bad key
@@ -340,23 +350,30 @@ async fn handle_client(mut client: impl Pipe) -> anyhow::Result<()> {
         EitherPipe::Right(client)
     };
 
-    let (client_read, client_write) = tokio::io::split(client);
-    let mut mux = PicoMux::new(client_read, client_write);
-    if private {
-        // Kestrel: a device that vanished (sleep, lost network) is noticed
-        // in a few minutes: a ping after each idle minute, three misses
-        mux.set_liveness_misses(3);
-        mux.set_liveness(LivenessConfig {
-            ping_interval: Duration::from_secs(60),
-            timeout: Duration::from_secs(30),
-        });
-    } else {
-        mux.set_liveness(LivenessConfig {
-            ping_interval: Duration::from_secs(1800),
-            timeout: Duration::from_secs(300),
-        });
-    }
-    mux.set_debloat(true);
+    // Kestrel: a session that may outlive this connection, if the device asks
+    let mut links = None;
+    let mux = match &device {
+        Some((device, _)) if crate::kestrel::links::enabled() => {
+            // devices always say something at once
+            let (id, mut client) = tokio::time::timeout(
+                Duration::from_secs(120),
+                kestrel_braid::greeting::receive(client),
+            )
+            .await
+            .context("silent after its handshake")??;
+            match id {
+                Some(id) => {
+                    kestrel_braid::greeting::welcome(&mut client).await?;
+                    let started = crate::kestrel::links::start(device, id, client)?;
+                    let session = started.session.clone();
+                    links = Some(started);
+                    Mux::Links(session)
+                }
+                None => Mux::Pico(pico_mux(client, private)),
+            }
+        }
+        _ => Mux::Pico(pico_mux(client, private)),
+    };
     // Kestrel: revoking the device (or replacing its key) ends this session
     let live = device
         .as_ref()
@@ -378,7 +395,7 @@ async fn handle_client(mut client: impl Pipe) -> anyhow::Result<()> {
         let eyeball_addr = eyeball_addr_for_session(session_key);
         let dialer = EyeballDialer::new(eyeball_addr);
         loop {
-            let stream = mux.accept().await?;
+            let stream: MuxStream = mux.accept().await?;
             let metadata = String::from_utf8_lossy(stream.metadata()).to_string();
 
             // special metadata forms
@@ -440,11 +457,58 @@ async fn handle_client(mut client: impl Pipe) -> anyhow::Result<()> {
     };
     let cut = async {
         revoked.await;
-        mux.kill(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "the device is no longer allowed",
-        ));
+        mux.kill("the device is no longer allowed");
         anyhow::bail!("the device is no longer allowed")
     };
-    (serve, cut).race().await
+    let ended = (serve, cut).race().await;
+    drop(links);
+    ended
+}
+
+fn pico_mux(client: impl Pipe, private: bool) -> PicoMux {
+    let (client_read, client_write) = tokio::io::split(client);
+    let mut mux = PicoMux::new(client_read, client_write);
+    if private {
+        // Kestrel: a device that vanished (sleep, lost network) is noticed
+        // in a few minutes: a ping after each idle minute, three misses
+        mux.set_liveness_misses(3);
+        mux.set_liveness(LivenessConfig {
+            ping_interval: Duration::from_secs(60),
+            timeout: Duration::from_secs(30),
+        });
+    } else {
+        mux.set_liveness(LivenessConfig {
+            ping_interval: Duration::from_secs(1800),
+            timeout: Duration::from_secs(300),
+        });
+    }
+    mux.set_debloat(true);
+    mux
+}
+
+/// What carries a client's streams.
+enum Mux {
+    /// One connection, and gone with it.
+    Pico(PicoMux),
+    /// Kestrel: as many connections as it takes.
+    Links(Arc<kestrel_braid::Session>),
+}
+
+impl Mux {
+    async fn accept(&self) -> std::io::Result<MuxStream> {
+        Ok(match self {
+            Mux::Pico(mux) => mux.accept().await?.into(),
+            Mux::Links(session) => session.accept().await?.into(),
+        })
+    }
+
+    fn kill(&self, why: &str) {
+        match self {
+            Mux::Pico(mux) => mux.kill(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                why.to_string(),
+            )),
+            Mux::Links(session) => session.kill(why),
+        }
+    }
 }

@@ -3,8 +3,8 @@
 #
 #   conn-rate-test.sh [seconds-per-phase]
 #
-# The exits' firewalls drop new connections from one address above 20/min
-# (burst 40). One device, with both live exits behind counting relays, through
+# The exits' firewalls drop new connections from one address above 40 a
+# second (burst 120), which only a network that kills connections calls for. One device, with both live exits behind counting relays, through
 # three phases: connected, one exit cut off, the exit back. Prints the new
 # connections each exit got per phase and the busiest minute, and fails if a
 # single device would come near the firewall's limit.
@@ -89,6 +89,6 @@ for city in ("Chicago", "Frankfurt"):
     busiest = max((sum(t0 <= t < t0 + 60 for t in ts) for t0 in ts), default=0)
     worst = max(worst, busiest)
     print(f"{city:9} new connections: " + ", ".join(f"{n} {c}" for n, c in zip(names, per)) + f"; busiest minute {busiest}")
-print(f"device was on {on}; firewall drops above 20/min after a burst of 40")
-sys.exit(0 if worst <= 20 else 1)
+print(f"device was on {on}; firewall drops above 40/s after a burst of 120; on a good network this should stay under 60/min")
+sys.exit(0 if worst <= 60 else 1)
 PY

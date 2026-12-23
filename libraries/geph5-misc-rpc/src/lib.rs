@@ -17,8 +17,11 @@ pub async fn write_prepend_length<W: AsyncWrite + Unpin>(
     let len = value.len() as u32;
     let len_buf = len.to_be_bytes();
 
-    out.write_all(&len_buf).await?;
-    out.write_all(value).await?;
+    // in one write: a stealth link pads each small one
+    let mut message = Vec::with_capacity(value.len() + 4);
+    message.extend_from_slice(&len_buf);
+    message.extend_from_slice(value);
+    out.write_all(&message).await?;
     out.flush().await
 }
 

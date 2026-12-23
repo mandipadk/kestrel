@@ -28,6 +28,7 @@ mod early_death;
 mod http_proxy;
 mod kestrel_disguise;
 mod kestrel_exits;
+mod kestrel_links;
 mod litecopy;
 pub mod logging;
 mod session;

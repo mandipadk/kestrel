@@ -76,6 +76,8 @@ impl Listener for TcpListener {
                         continue;
                     }
 
+                    prefer_bbr(&conn);
+
                     let addr = match conn.peer_addr() {
                         Ok(addr) => addr.to_string(),
                         Err(err) => {
@@ -113,21 +115,62 @@ fn set_tcp_options(conn: &tokio::net::TcpStream) -> std::io::Result<()> {
         tracing::debug!(err = debug(err), "could not turn on TCP keepalive");
     }
 
-    // #[cfg(any(target_os = "linux", target_os = "android"))]
-    // unsafe {
-    //     use std::os::fd::AsRawFd;
-    //     let lowat: libc::c_int = 32768;
-    //     let ret = libc::setsockopt(
-    //         conn.as_raw_fd(),
-    //         libc::IPPROTO_TCP,
-    //         libc::TCP_NOTSENT_LOWAT,
-    //         &lowat as *const _ as *const libc::c_void,
-    //         std::mem::size_of_val(&lowat) as libc::socklen_t,
-    //     );
-    //     if ret != 0 {
-    //         return Err(std::io::Error::last_os_error());
-    //     }
-    // }
+    if let Err(err) = set_send_late(conn) {
+        tracing::debug!(err = debug(err), "could not limit unsent bytes");
+    }
+    Ok(())
+}
+
+/// BBR if this machine has it and lets us: it doesn't take every lost packet
+/// for a full network, and over a long or lossy way that is worth more than
+/// anything done above TCP. Without it (the `tcp_bbr` module, and its name in
+/// `net.ipv4.tcp_allowed_congestion_control`) the system's default stays.
+fn prefer_bbr(conn: &tokio::net::TcpStream) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    // (a peer on this machine loses nothing, and pacing only slows it)
+    if conn.peer_addr().is_ok_and(|peer| !peer.ip().to_canonical().is_loopback())
+        && let Err(err) = socket2::SockRef::from(conn).set_tcp_congestion(b"bbr")
+    {
+        tracing::debug!(err = debug(err), "no BBR");
+    }
+    let _ = conn;
+}
+
+/// Has the kernel take data only shortly before it can send it. Otherwise it
+/// takes as much as its buffer holds (megabytes, for a fast connection), and
+/// once the network slows down or loses packets, whatever is written next
+/// waits behind all of that.
+pub fn set_send_late(conn: &tokio::net::TcpStream) -> std::io::Result<()> {
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    ))]
+    {
+        use std::os::fd::AsRawFd;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        const TCP_NOTSENT_LOWAT: libc::c_int = libc::TCP_NOTSENT_LOWAT;
+        // (<netinet/tcp.h>; the libc crate doesn't have it)
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        const TCP_NOTSENT_LOWAT: libc::c_int = 0x201;
+        let unsent: libc::c_int = 32 * 1024;
+        // SAFETY: a valid descriptor, and a pointer to an int that outlives
+        // the call.
+        let ret = unsafe {
+            libc::setsockopt(
+                conn.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                TCP_NOTSENT_LOWAT,
+                (&raw const unsent).cast(),
+                std::mem::size_of_val(&unsent) as libc::socklen_t,
+            )
+        };
+        if ret != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    let _ = conn;
     Ok(())
 }
 

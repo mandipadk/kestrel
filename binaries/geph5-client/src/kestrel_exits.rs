@@ -449,12 +449,12 @@ type Connected = (Box<dyn Pipe>, ed25519_dalek::VerifyingKey, ExitDescriptor, us
 async fn dial_link(
     ctx: &AnyCtx<Config>,
     exit: &KestrelExit,
+    mode: &str,
 ) -> anyhow::Result<(ed25519_dalek::VerifyingKey, ExitDescriptor, Box<dyn Pipe>, bool)> {
     let device = ctx.init().kestrel_device.as_ref().context("not a Kestrel device")?;
     let (pubkey, descriptor, direct) =
         direct_dialer(ctx, &exit.endpoint, &exit.pubkey, &exit.city).await?;
     let disguise = exit.disguise.as_deref().filter(|_| disguise_usable(device, exit));
-    let mode = device.link.as_deref().unwrap_or("auto");
     let Some(url) = disguise.filter(|_| mode != "direct") else {
         if mode == "disguised" {
             // Always disguised, but none of the exits this device may use
@@ -505,6 +505,59 @@ async fn dial_link(
     Ok((pubkey, descriptor, pipe, was_disguised))
 }
 
+/// How this device is set to reach its exits: "auto", "direct" or "disguised".
+fn link_mode(ctx: &AnyCtx<Config>) -> &str {
+    ctx.init()
+        .kestrel_device
+        .as_ref()
+        .and_then(|d| d.link.as_deref())
+        .unwrap_or("auto")
+}
+
+/// Whether this device may reach exit `idx` directly, and disguised.
+pub(crate) fn ways(ctx: &AnyCtx<Config>, idx: usize) -> (bool, bool) {
+    let mode = link_mode(ctx);
+    let disguised = mode != "direct"
+        && ctx.init().kestrel_device.as_ref().is_some_and(|d| {
+            exit_list(ctx)
+                .get(idx)
+                .is_some_and(|e| disguise_usable(d, e))
+        });
+    // always disguised, without a disguised address yet: see `dial_link`
+    (mode != "disguised" || !disguised, disguised)
+}
+
+/// Dials exit `idx` one way only: another connection for a session it has.
+pub(crate) async fn dial_way(
+    ctx: &AnyCtx<Config>,
+    idx: usize,
+    disguised: bool,
+) -> anyhow::Result<(ed25519_dalek::VerifyingKey, Box<dyn Pipe>)> {
+    let exit = exit_list(ctx).get(idx).cloned().context("no such exit")?;
+    let (pubkey, _, pipe, _) = if disguised {
+        dial_link(ctx, &exit, "disguised").await?
+    } else {
+        dial_link_or_alternate(ctx, &exit, "direct").await?
+    };
+    Ok((pubkey, pipe))
+}
+
+/// Notes how the latest connection to the exit in use was made.
+pub(crate) fn note_link(ctx: &AnyCtx<Config>, disguised: bool) {
+    ctx.get(DISGUISED).store(disguised, Ordering::SeqCst);
+}
+
+/// Whether an exit other than `idx` that this device may use answers now.
+pub(crate) async fn another_answers(ctx: &AnyCtx<Config>, idx: usize) -> bool {
+    let others = candidates(ctx)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(i, _)| *i != idx)
+        .map(|(i, e)| Box::pin(attempt(ctx, i, e, false)));
+    let others: Vec<_> = others.collect();
+    !others.is_empty() && futures_util::future::select_ok(others).await.is_ok()
+}
+
 /// Another address an exit reported for itself (by key, lowercase).
 static ALTERNATE_ENDPOINT: CtxField<RwLock<std::collections::HashMap<String, String>>> =
     |_| RwLock::new(Default::default());
@@ -532,6 +585,7 @@ fn reported_moves(current: &[KestrelExit], told: &[KestrelExit]) -> Vec<(String,
 async fn dial_link_or_alternate(
     ctx: &AnyCtx<Config>,
     exit: &KestrelExit,
+    mode: &str,
 ) -> anyhow::Result<(ed25519_dalek::VerifyingKey, ExitDescriptor, Box<dyn Pipe>, bool)> {
     let key = exit.pubkey.to_ascii_lowercase();
     let alternate = ctx
@@ -542,14 +596,14 @@ async fn dial_link_or_alternate(
         .cloned()
         .filter(|a| *a != exit.endpoint);
     let Some(alternate) = alternate else {
-        return dial_link(ctx, exit).await;
+        return dial_link(ctx, exit, mode).await;
     };
     let mut moved = exit.clone();
     moved.endpoint = alternate.clone();
-    let here = async { dial_link(ctx, exit).await.map(|v| (v, false)) };
+    let here = async { dial_link(ctx, exit, mode).await.map(|v| (v, false)) };
     let there = async {
         tokio::time::sleep(ALTERNATE_AFTER).await;
-        dial_link(ctx, &moved).await.map(|v| (v, true))
+        dial_link(ctx, &moved, mode).await.map(|v| (v, true))
     };
     let (v, used_alternate) = futures_util::future::select_ok([
         Box::pin(here) as std::pin::Pin<Box<dyn std::future::Future<Output = _> + Send>>,
@@ -587,7 +641,7 @@ async fn attempt(
     connecting: bool,
 ) -> anyhow::Result<Connected> {
     async {
-        let (pubkey, descriptor, pipe, disguised) = dial_link_or_alternate(ctx, &exit).await?;
+        let (pubkey, descriptor, pipe, disguised) = dial_link_or_alternate(ctx, &exit, link_mode(ctx)).await?;
         // a Kestrel device has no broker: its credential is its device key
         let authed = match client_auth(ctx, bytes::Bytes::new(), pipe, pubkey).await {
             Ok(authed) => authed,
@@ -913,6 +967,7 @@ mod tests {
             secret: "11".repeat(32),
             stealth: true,
             vpn_mtu: None,
+            single_connection: false,
             classical_handshake: false,
             exits,
             exit_choice: None,

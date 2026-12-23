@@ -1,6 +1,7 @@
 //! Kestrel private mode: only devices listed in the device file may use this
 //! exit. There is no broker, no account and no free tier.
 
+pub mod links;
 pub mod shield;
 pub mod stealth;
 
@@ -554,9 +555,17 @@ async fn network_of(ip: IpAddr) -> (u32, String) {
 /// address itself is not kept), whether it came in hidden, and whether its
 /// handshake was quantum-safe.
 pub fn note_connection(device: &Device, ip: Option<IpAddr>, stealth: bool, quantum_safe: bool) {
+    usage_for(&device.name)
+        .quantum_safe
+        .store(quantum_safe, Ordering::Relaxed);
+    note_link(device, ip, stealth);
+}
+
+/// The same for a link added to a session, whose keys come from the session's
+/// own handshake.
+pub fn note_link(device: &Device, ip: Option<IpAddr>, stealth: bool) {
     let usage = usage_for(&device.name);
     usage.stealth.store(stealth, Ordering::Relaxed);
-    usage.quantum_safe.store(quantum_safe, Ordering::Relaxed);
     // devices only come from this host through the disguised address's edge
     usage
         .disguised

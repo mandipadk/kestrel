@@ -69,6 +69,11 @@ pub trait ControlProtocol {
     /// Kestrel: asks the exit about this device through the tunnel.
     /// `request` is "status", "shield-pause" or "shield-resume".
     async fn kestrel_exit(&self, request: String) -> Result<serde_json::Value, String>;
+
+    /// Kestrel: the connections that carry each session at the moment (kind,
+    /// age, bytes, round trip, whether it's working), how many there have
+    /// been, and what the network was found to do to them.
+    async fn kestrel_links(&self) -> Vec<serde_json::Value>;
     /// Kestrel: for the apps on wake and when the network changes. Takes
     /// `{"reason": "wake" | "network-change" | "retry" | ..., "disguise_addrs":
     /// {"<city>": ["ip:port", ...]}, "disguise_urls": {"<city>": "wss://..."}}`
@@ -78,7 +83,8 @@ pub trait ControlProtocol {
     /// for, and stale ones are refused), dials again without waiting out the
     /// retry backoff, and rechecks which exit is fastest. "wake" checks every
     /// session answers and closes the ones that don't; any other reason
-    /// closes every session. Answers `{"closed_sessions": n,
+    /// closes every session that is a single connection. A session that
+    /// outlives its connections makes new ones, and stays. Answers `{"closed_sessions": n,
     /// "disguise_addrs_set": [city], "errors": [text], "disguises":
     /// {"<city>": "wss://..."}}`.
     async fn kestrel_network_changed(

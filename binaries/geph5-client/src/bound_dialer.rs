@@ -96,6 +96,7 @@ impl Dialer for BoundTcpDialer {
         };
         let _ = inner.set_nodelay(true);
         let _ = sillad::tcp::set_keepalive(&inner);
+        let _ = sillad::tcp::set_send_late(&inner);
         Ok(BoundTcpPipe(inner, self.dest_addr.to_string()))
     }
 }

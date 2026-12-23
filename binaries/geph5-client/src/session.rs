@@ -12,6 +12,7 @@ use geph5_misc_rpc::{
 };
 
 use geph5_rt::TimeoutExt;
+use kestrel_braid::MuxStream;
 use parking_lot::Mutex;
 use picomux::{LivenessConfig, PicoMux, PingStats};
 use rand::Rng;
@@ -40,6 +41,7 @@ use crate::{
     client::CtxField,
     early_death::EARLY_DEATHS,
     get_dialer::{get_dialer, get_dialer_preferring},
+    kestrel_links::{Links, Started},
     spoof_dns::fake_dns_backtranslate,
     stats::{stat_incr_num, stat_set_num},
     traffcount::TRAFF_COUNT,
@@ -149,10 +151,10 @@ impl Drop for SessionUseGuard {
     }
 }
 
-/// Wraps a `picomux::Stream` so dropping the returned pipe automatically
+/// Wraps a session's stream so dropping the returned pipe automatically
 /// decrements the parent session's active-stream counter for graceful draining.
 struct TrackedPipe {
-    inner: picomux::Stream,
+    inner: MuxStream,
     _guard: SessionUseGuard,
 }
 
@@ -208,7 +210,7 @@ struct LatencyTracker {
 }
 
 impl LatencyTracker {
-    fn sync_mux_ping(&mut self, mux: &PicoMux) {
+    fn sync_mux_ping(&mut self, mux: &Mux) {
         if let Some(mux_stats) = mux.ping_stats()
             && mux_stats.seq != self.last_mux_ping_seq
         {
@@ -223,6 +225,84 @@ impl LatencyTracker {
     }
 }
 
+/// What carries a session's streams.
+enum Mux {
+    /// One connection, and the session ends with it.
+    Pico(PicoMux),
+    /// Kestrel: as many connections as it takes, one after another or several
+    /// at once.
+    Links(Links),
+}
+
+impl Mux {
+    async fn open(&self, metadata: &[u8]) -> std::io::Result<MuxStream> {
+        match self {
+            Mux::Pico(mux) => Ok(mux.open(metadata).await?.into()),
+            Mux::Links(links) => links.open(metadata).await,
+        }
+    }
+
+    fn is_alive(&self) -> bool {
+        match self {
+            Mux::Pico(mux) => mux.is_alive(),
+            Mux::Links(links) => links.is_alive(),
+        }
+    }
+
+    /// Alive, and with a way through at the moment.
+    fn is_connected(&self) -> bool {
+        match self {
+            Mux::Pico(mux) => mux.is_alive(),
+            Mux::Links(links) => links.is_connected(),
+        }
+    }
+
+    fn outlives_connections(&self) -> bool {
+        matches!(self, Mux::Links(_))
+    }
+
+    fn kill(&self, why: &'static str) {
+        match self {
+            Mux::Pico(mux) => mux.kill(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                why,
+            )),
+            Mux::Links(links) => links.kill(why),
+        }
+    }
+
+    async fn wait_until_dead(&self) -> anyhow::Result<()> {
+        match self {
+            Mux::Pico(mux) => mux.wait_until_dead().await,
+            Mux::Links(links) => Err(anyhow::anyhow!(links.ended().await)),
+        }
+    }
+
+    /// Checks the peer is there. A session on one connection dies if it says
+    /// nothing within `timeout`; one on links looks for another.
+    fn probe(&self, timeout: Duration) {
+        match self {
+            Mux::Pico(mux) => mux.probe(timeout),
+            Mux::Links(links) => links.check(),
+        }
+    }
+
+    fn probe_after_sleep(&self, within: Duration, pings: u32) {
+        match self {
+            Mux::Pico(mux) => mux.probe_after_sleep(within, pings),
+            Mux::Links(links) => links.woke(),
+        }
+    }
+
+    fn ping_stats(&self) -> Option<PingStats> {
+        match self {
+            Mux::Pico(mux) => mux.ping_stats(),
+            // (opening streams measures it)
+            Mux::Links(_) => None,
+        }
+    }
+}
+
 struct ConnectedSession {
     id: u64,
     exit_pubkey: [u8; 32],
@@ -230,7 +310,7 @@ struct ConnectedSession {
     bridge_addr: SocketAddr,
     connected_info: ConnectedInfo,
     connected_at: Instant,
-    mux: Arc<PicoMux>,
+    mux: Arc<Mux>,
     accounting: Arc<BwAccountant>,
     uses: Arc<SessionUseCounter>,
     pending_opens: AtomicUsize,
@@ -309,6 +389,8 @@ struct PoolSnapshot {
     last_open_at: Option<Instant>,
     opens_since_scale_up: usize,
     preferred_bridge: Option<SocketAddr>,
+    /// Kestrel: a session here sees to its own connections.
+    outlives_connections: bool,
 }
 
 struct SessionPool {
@@ -374,10 +456,7 @@ impl SessionPool {
     fn insert(&self, session: Arc<ConnectedSession>) {
         // Kestrel: the device moved to another exit while this one connected
         if !session.on_exit_in_use() {
-            session.mux.kill(std::io::Error::new(
-                std::io::ErrorKind::ConnectionAborted,
-                "the device moved to another exit",
-            ));
+            session.mux.kill("the device moved to another exit");
         }
         self.inner.lock().sessions.push(session);
         self.notify_state();
@@ -426,6 +505,10 @@ impl SessionPool {
             last_open_at: inner.last_open_at,
             opens_since_scale_up: inner.opens_since_scale_up,
             preferred_bridge: newest_active.map(|s| s.bridge_addr),
+            outlives_connections: inner
+                .sessions
+                .iter()
+                .any(|s| s.is_active() && s.mux.outlives_connections()),
         }
     }
 
@@ -605,7 +688,7 @@ impl SessionPool {
         let active: Vec<ConnectedInfo> = inner
             .sessions
             .iter()
-            .filter(|s| s.is_active())
+            .filter(|s| s.is_active() && s.mux.is_connected())
             .map(|s| s.connected_info.clone())
             .collect();
         if !active.is_empty() {
@@ -614,18 +697,32 @@ impl SessionPool {
         inner
             .sessions
             .iter()
-            .filter(|s| s.mux.is_alive())
+            .filter(|s| s.mux.is_connected())
             .map(|s| s.connected_info.clone())
             .collect()
     }
 
     fn has_connected(&self) -> bool {
-        self.inner.lock().sessions.iter().any(|s| s.mux.is_alive())
+        self.inner.lock().sessions.iter().any(|s| s.mux.is_connected())
     }
 }
 
 pub(crate) fn connected_infos(ctx: &AnyCtx<Config>) -> Vec<ConnectedInfo> {
     ctx.get(SESSION_POOL).connected_infos()
+}
+
+/// Kestrel: how the sessions that outlive their connections are doing.
+pub(crate) fn links_report(ctx: &AnyCtx<Config>) -> Vec<serde_json::Value> {
+    ctx.get(SESSION_POOL)
+        .inner
+        .lock()
+        .sessions
+        .iter()
+        .filter_map(|s| match &*s.mux {
+            Mux::Links(links) => Some(links.report()),
+            Mux::Pico(_) => None,
+        })
+        .collect()
 }
 
 pub(crate) fn has_connected_sessions(ctx: &AnyCtx<Config>) -> bool {
@@ -648,7 +745,7 @@ impl SessionPool {
         let inner = self.inner.lock();
         let mut killed = 0;
         for s in inner.sessions.iter().filter(|s| which(s)) {
-            s.mux.kill(std::io::Error::new(std::io::ErrorKind::ConnectionAborted, why));
+            s.mux.kill(why);
             killed += 1;
         }
         drop(inner);
@@ -666,6 +763,16 @@ impl SessionPool {
     fn probe_all_after_sleep(&self) {
         for s in self.inner.lock().sessions.iter() {
             s.mux.probe_after_sleep(WAKE_PROBE_WITHIN, WAKE_PROBE_PINGS);
+        }
+    }
+
+    /// The device is on another network: sessions that outlive their
+    /// connections are told, and make new ones there.
+    fn move_to_new_network(&self) {
+        for s in self.inner.lock().sessions.iter() {
+            if let Mux::Links(links) = &*s.mux {
+                links.network_changed();
+            }
         }
     }
 
@@ -709,7 +816,12 @@ pub(crate) fn reconnect(ctx: &AnyCtx<Config>, reason: &str) -> usize {
             0
         }
         "addresses" => 0,
-        _ => pool.kill_where(|_| true, "reconnecting"),
+        // a session that can move to the new network does
+        _ => {
+            crate::kestrel_links::forget_network(ctx);
+            pool.move_to_new_network();
+            pool.kill_where(|s| !s.mux.outlives_connections(), "reconnecting")
+        }
     };
     ctx.get(EARLY_DEATHS).clear();
     let r = ctx.get(RECONNECT);
@@ -937,7 +1049,7 @@ enum OpenTunnelError {
 fn wrap_stream(
     ctx: &AnyCtx<Config>,
     session: &Arc<ConnectedSession>,
-    mut conn: picomux::Stream,
+    mut conn: MuxStream,
     guard: SessionUseGuard,
 ) -> Box<dyn sillad::Pipe> {
     let ctx = ctx.clone();
@@ -999,7 +1111,7 @@ async fn open_tunnel_on_session(
     ctx: &AnyCtx<Config>,
     session: &Arc<ConnectedSession>,
     cmd: &RichTunnelCommand,
-) -> Result<picomux::Stream, OpenTunnelError> {
+) -> Result<MuxStream, OpenTunnelError> {
     open_tunnel_on_session_with_timeout(ctx, session, cmd, TUNNEL_OPEN_TIMEOUT).await
 }
 
@@ -1008,7 +1120,7 @@ async fn open_tunnel_on_session_with_timeout(
     session: &Arc<ConnectedSession>,
     cmd: &RichTunnelCommand,
     timeout: Duration,
-) -> Result<picomux::Stream, OpenTunnelError> {
+) -> Result<MuxStream, OpenTunnelError> {
     session.pending_opens.fetch_add(1, Ordering::Relaxed);
     scopeguard::defer!({
         session.pending_opens.fetch_sub(1, Ordering::Relaxed);
@@ -1090,6 +1202,11 @@ async fn open_tunnel_on_session_with_timeout(
         jitter_ms = stats.jitter.as_millis(),
         "tunnel opened"
     );
+    // DNS isn't worth asking twice for; what else goes over UDP is meant to
+    // cope with a lost packet, and better off for it than with a late one
+    if cmd.protocol == "udp" && !cmd.host.ends_with(":53") {
+        return Ok(stream.into_packets());
+    }
     Ok(stream)
 }
 
@@ -1194,6 +1311,15 @@ pub async fn run_session(ctx: AnyCtx<Config>) -> Infallible {
                         _ = woken => {}
                     }
                 }
+            }
+            continue;
+        }
+
+        if snap.outlives_connections {
+            // one session is enough: it adds and replaces connections itself
+            tokio::select! {
+                _ = pool.wait_state_change(seen_state) => {}
+                Some(_) = session_tasks.join_next(), if !session_tasks.is_empty() => {}
             }
             continue;
         }
@@ -1425,9 +1551,25 @@ async fn establish_session(
             level: None,
         };
         let slot = crate::kestrel_exits::active_slot(ctx);
+        let single = ctx
+            .init()
+            .kestrel_device
+            .as_ref()
+            .is_some_and(|d| d.single_connection);
+        let protocol = authed_pipe.protocol().to_string();
+        let mux = if single {
+            start_mux(authed_pipe, true)
+        } else {
+            let disguised = crate::kestrel_exits::link(ctx) == "disguised";
+            match crate::kestrel_links::start(ctx, authed_pipe, idx, disguised).await? {
+                Started::Links(links) => Mux::Links(links),
+                Started::Pico(pipe) => start_mux(pipe, true),
+            }
+        };
         return finish_session(
             ctx,
-            authed_pipe,
+            mux,
+            protocol,
             pubkey,
             exit,
             addr,
@@ -1480,9 +1622,14 @@ async fn establish_session(
     .timeout(timeout_time)
     .await
     .context("overall dial/mux/auth timeout")??;
+    let protocol = authed_pipe.protocol().to_string();
+    // Kestrel: a device's sessions all go to the owner's exits, with or
+    // without an exit list
+    let mux = start_mux(authed_pipe, is_kestrel_device(ctx));
     finish_session(
         ctx,
-        authed_pipe,
+        mux,
+        protocol,
         pubkey,
         exit,
         addr,
@@ -1496,7 +1643,8 @@ async fn establish_session(
 #[allow(clippy::too_many_arguments)]
 async fn finish_session(
     ctx: &AnyCtx<Config>,
-    authed_pipe: impl Pipe,
+    mux: Mux,
+    protocol: String,
     pubkey: VerifyingKey,
     exit: geph5_broker_protocol::ExitDescriptor,
     addr: SocketAddr,
@@ -1505,14 +1653,10 @@ async fn finish_session(
     kestrel_exit: Option<(usize, Arc<AtomicUsize>)>,
 ) -> anyhow::Result<EstablishedSession> {
     let connected_info = ConnectedInfo {
-        protocol: authed_pipe.protocol().to_string(),
+        protocol,
         exit: exit.clone(),
         bridge: bridge_addr_for_session(Some(addr), &exit),
     };
-    // Kestrel: a device's sessions all go to the owner's exits, with or
-    // without an exit list
-    let mux = start_mux(authed_pipe, kestrel_exit.is_some() || is_kestrel_device(ctx));
-
     // Register session metadata before exposing the session to the pool.
     mux.open(&serde_json::to_vec(&ctx.init().sess_metadata)?)
         .await
@@ -1533,7 +1677,7 @@ async fn finish_session(
         bridge_addr: addr,
         connected_info,
         connected_at,
-        mux,
+        mux: Arc::new(mux),
         accounting,
         uses: Arc::new(SessionUseCounter::new()),
         pending_opens: AtomicUsize::new(0),
@@ -1753,7 +1897,7 @@ fn is_unique_local(addr: std::net::Ipv6Addr) -> bool {
     (addr.segments()[0] & 0xfe00) == 0xfc00
 }
 
-fn start_mux(authed_pipe: impl Pipe, kestrel: bool) -> Arc<PicoMux> {
+fn start_mux(authed_pipe: impl Pipe, kestrel: bool) -> Mux {
     let (read, write) = tokio::io::split(authed_pipe);
     let mut mux = PicoMux::new(read, write);
     if kestrel {
@@ -1773,7 +1917,7 @@ fn start_mux(authed_pipe: impl Pipe, kestrel: bool) -> Arc<PicoMux> {
         });
     }
     mux.set_debloat(true);
-    Arc::new(mux)
+    Mux::Pico(mux)
 }
 
 async fn session_credentials(
@@ -1948,7 +2092,7 @@ mod tests {
     ) -> (Arc<ConnectedSession>, PicoMux) {
         let (a_write, b_read) = tokio::io::duplex(64);
         let (b_write, a_read) = tokio::io::duplex(64);
-        let mux = Arc::new(PicoMux::new(a_read, a_write));
+        let mux = Arc::new(Mux::Pico(PicoMux::new(a_read, a_write)));
         let peer_mux = PicoMux::new(b_read, b_write);
         let exit = sample_exit();
         let addr = SocketAddr::from((Ipv4Addr::new(203, 0, 113, id as u8), 443));
@@ -2195,7 +2339,7 @@ mod tests {
         let (_b_write, a_read) = tokio::io::duplex(1 << 16);
         let (s1, _unused_peer) = dummy_session(1, [4; 32], Instant::now());
         let s1 = Arc::new(ConnectedSession {
-            mux: Arc::new(PicoMux::new(a_read, a_write)),
+            mux: Arc::new(Mux::Pico(PicoMux::new(a_read, a_write))),
             id: s1.id,
             exit_pubkey: s1.exit_pubkey,
             exit_label: s1.exit_label.clone(),
@@ -2271,7 +2415,7 @@ mod tests {
         let (b_write, a_read) = tokio::io::duplex(1 << 16);
         let (s, _unused_peer) = dummy_session(id, exit_pubkey, Instant::now());
         let s = Arc::new(ConnectedSession {
-            mux: Arc::new(PicoMux::new(a_read, a_write)),
+            mux: Arc::new(Mux::Pico(PicoMux::new(a_read, a_write))),
             id: s.id,
             exit_pubkey: s.exit_pubkey,
             exit_label: s.exit_label.clone(),
@@ -2467,7 +2611,7 @@ mod tests {
         tokio::spawn(forward(z_read, w_write, hold));
         let (s, _unused_peer) = dummy_session(id, [12; 32], Instant::now());
         let s = Arc::new(ConnectedSession {
-            mux: Arc::new(PicoMux::new(a_read, a_write)),
+            mux: Arc::new(Mux::Pico(PicoMux::new(a_read, a_write))),
             id: s.id,
             exit_pubkey: s.exit_pubkey,
             exit_label: s.exit_label.clone(),

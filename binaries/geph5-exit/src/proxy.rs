@@ -12,6 +12,7 @@ use geph5_misc_rpc::tunnel_command::{RichTunnelResponse, TunnelCommand};
 
 use futures_concurrency::future::Race;
 use geph5_rt::TimeoutExt;
+use kestrel_braid::MuxStream;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpStream, UdpSocket};
 
@@ -22,7 +23,15 @@ use crate::{
     ratelimit::RateLimiter,
 };
 
+/// How long a connection stays, with nothing moving, once one side has
+/// finished sending.
+const HALF_CLOSED_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// On a public exit, how long a connection may be silent before it is closed.
 const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+/// On a private one: the device's own connections (SSH, push, a database
+/// console) may well be silent for hours, and there are few of them.
+const PRIVATE_TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(24 * 3600);
 
 static ACTIVE_PROXY_TASKS: AtomicUsize = AtomicUsize::new(0);
 
@@ -76,7 +85,7 @@ pub async fn proxy_stream(
     dialer: EyeballDialer,
     sess_metadata: Arc<serde_json::Value>,
     ratelimit: RateLimiter,
-    stream: picomux::Stream,
+    stream: MuxStream,
     is_free: bool,
 ) -> anyhow::Result<()> {
     let _active_task = ActiveProxyTask::new();
@@ -140,7 +149,7 @@ async fn open_tunnel(
     cmd: &TunnelCommand,
     is_rich: bool,
     is_free: bool,
-    stream: &mut picomux::Stream,
+    stream: &mut MuxStream,
 ) -> anyhow::Result<OpenedTunnel> {
     let start = Instant::now();
     let protocol = cmd.protocol().to_string();
@@ -189,6 +198,8 @@ async fn open_tunnel(
                 .timeout(Duration::from_secs(5))
                 .await
                 .context(format!("timeout in TCP dial to {:?}", dest_addrs))??;
+            // it may be silent for hours: notice if the other side is gone
+            let _ = sillad::tcp::set_keepalive(&dest_tcp);
             let latency = start.elapsed();
             let resolved_addr = dest_tcp.peer_addr()?;
             tracing::trace!(
@@ -244,11 +255,17 @@ async fn open_tunnel(
 }
 
 async fn proxy_tcp(
-    stream: picomux::Stream,
+    stream: MuxStream,
     dest_tcp: TcpStream,
     ratelimit: RateLimiter,
 ) -> anyhow::Result<()> {
-    proxy_tcp_with_timeout(stream, dest_tcp, ratelimit, TCP_IDLE_TIMEOUT).await
+    let private = crate::CONFIG_FILE.get().is_some_and(|c| c.broker.is_none());
+    let idle = if private {
+        PRIVATE_TCP_IDLE_TIMEOUT
+    } else {
+        TCP_IDLE_TIMEOUT
+    };
+    proxy_tcp_with_timeout(stream, dest_tcp, ratelimit, idle).await
 }
 
 async fn proxy_tcp_with_timeout(
@@ -260,13 +277,42 @@ async fn proxy_tcp_with_timeout(
     let (read_stream, mut write_stream) = tokio::io::split(stream);
     let (read_dest, mut write_dest) = tokio::io::split(dest);
     let activity = IdleActivity::new();
-    let up = ratelimit.io_copy(read_stream, &mut write_dest, || activity.touch());
-    let dn = ratelimit.io_copy(read_dest, &mut write_stream, || activity.touch());
+    // Either side may say it has finished sending and still be waiting for the
+    // rest from the other. It gets that, as long as the rest keeps coming.
+    let half_closed = std::sync::atomic::AtomicBool::new(false);
+    let finished_sending = || {
+        activity.touch();
+        half_closed.store(true, std::sync::atomic::Ordering::Relaxed);
+    };
+    let up = async {
+        ratelimit
+            .io_copy(read_stream, &mut write_dest, || activity.touch())
+            .await?;
+        finished_sending();
+        write_dest.shutdown().await
+    };
+    let dn = async {
+        ratelimit
+            .io_copy(read_dest, &mut write_stream, || activity.touch())
+            .await?;
+        finished_sending();
+        write_stream.shutdown().await
+    };
     let idle = async {
         loop {
-            let deadline = activity.deadline(idle_timeout);
-            tokio::time::sleep_until(deadline).await;
-            if tokio::time::Instant::now() >= activity.deadline(idle_timeout) {
+            // (looked at this often: the timeout is a shorter one from the
+            // moment one side has finished)
+            tokio::time::sleep(HALF_CLOSED_IDLE_TIMEOUT.min(idle_timeout) / 4).await;
+            let half_closed = half_closed.load(std::sync::atomic::Ordering::Relaxed);
+            let timeout = if half_closed {
+                HALF_CLOSED_IDLE_TIMEOUT.min(idle_timeout)
+            } else {
+                idle_timeout
+            };
+            if tokio::time::Instant::now() >= activity.deadline(timeout) {
+                if half_closed {
+                    return Ok(());
+                }
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     "timeout in TCP idle",
@@ -274,17 +320,19 @@ async fn proxy_tcp_with_timeout(
             }
         }
     };
-    (up, dn, idle).race().await?;
+    let both = async { tokio::try_join!(up, dn).map(|_| ()) };
+    (both, idle).race().await?;
     Ok(())
 }
 
 async fn proxy_udp(
-    stream: picomux::Stream,
+    stream: MuxStream,
     udp_socket: UdpSocket,
     ratelimit: RateLimiter,
 ) -> anyhow::Result<()> {
     const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-    let (read_stream, mut write_stream) = tokio::io::split(stream);
+    // a lost packet is the application's business; a late one helps nobody
+    let (read_stream, mut write_stream) = tokio::io::split(stream.into_packets());
     let last_activity = std::sync::Mutex::new(tokio::time::Instant::now());
     let up_loop = async {
         let mut read_stream = BufReader::new(read_stream);
@@ -328,7 +376,7 @@ async fn proxy_udp(
 }
 
 async fn fail_rich_open(
-    mut stream: picomux::Stream,
+    mut stream: MuxStream,
     is_rich: bool,
     err: anyhow::Error,
 ) -> anyhow::Result<()> {
@@ -348,7 +396,7 @@ async fn fail_rich_open(
 }
 
 async fn proxy_dns(
-    stream: picomux::Stream,
+    stream: MuxStream,
     filter: FilterOptions,
     device: Option<String>,
 ) -> anyhow::Result<()> {
@@ -402,7 +450,7 @@ mod tests {
                 EyeballDialer::new(None),
                 Arc::new(serde_json::Value::Null),
                 RateLimiter::unlimited(BwAccount::unlimited(), None),
-                stream,
+                stream.into(),
                 false,
             );
             // A large inline setup or protocol future previously made every
@@ -444,6 +492,32 @@ mod tests {
                 .downcast_ref::<std::io::Error>()
                 .expect("expected io::Error");
             assert_eq!(io_err.kind(), std::io::ErrorKind::TimedOut);
+        });
+    }
+
+    #[test]
+    fn the_answer_still_comes_after_the_question_has_ended() {
+        geph5_rt::block_on(async {
+            let (mut client_end, proxy_client) = tokio::io::duplex(4096);
+            let (proxy_dest, mut dest_end) = tokio::io::duplex(4096);
+            let proxy = geph5_rt::spawn(proxy_tcp_with_timeout(
+                proxy_client,
+                proxy_dest,
+                RateLimiter::unlimited(BwAccount::unlimited(), None),
+                Duration::from_secs(5),
+            ));
+            client_end.write_all(b"question").await.unwrap();
+            client_end.shutdown().await.unwrap();
+            let mut question = String::new();
+            dest_end.read_to_string(&mut question).await.unwrap();
+            assert_eq!(question, "question");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            dest_end.write_all(b"answer").await.unwrap();
+            dest_end.shutdown().await.unwrap();
+            let mut answer = String::new();
+            client_end.read_to_string(&mut answer).await.unwrap();
+            assert_eq!(answer, "answer");
+            proxy.await.unwrap();
         });
     }
 }

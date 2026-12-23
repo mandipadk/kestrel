@@ -74,6 +74,7 @@ ordered-float = "5.5.0"
 parking_lot = "0.12.5"
 percent-encoding = { version = "2.3.2", optional = true }
 picomux = { version = "0.3.4", path = "../../libraries/picomux" }
+kestrel-braid = { version = "0.1.0", path = "../../libraries/kestrel-braid" }
 pin-project = "1.1.13"
 prefix-trie = "0.7.0"
 psl = "2.1.226"

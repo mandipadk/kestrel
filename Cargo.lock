@@ -2124,6 +2124,7 @@ dependencies = [
  "ipstack-geph",
  "isocountry",
  "itertools",
+ "kestrel-braid",
  "libc",
  "minisign-verify",
  "mizaru2",
@@ -2204,6 +2205,7 @@ dependencies = [
  "hex",
  "ipnet",
  "isocountry",
+ "kestrel-braid",
  "libc",
  "mizaru2",
  "moka",
@@ -2894,6 +2896,24 @@ checksum = "01737161ba802849cfd486b5bd209d38ba4943494c249a8126005170c7621edd"
 dependencies = [
  "crypto-common 0.2.2",
  "rand_core 0.10.1",
+]
+
+[[package]]
+name = "kestrel-braid"
+version = "0.1.0"
+dependencies = [
+ "ahash",
+ "async-channel",
+ "blake3",
+ "bytes",
+ "futures-util",
+ "geph5-rt",
+ "parking_lot",
+ "picomux",
+ "rand 0.9.5",
+ "sillad",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

@@ -88,7 +88,7 @@ PY
 }
 
 # done_with_last: stop the newest client (one device opens up to ~7 connections a
-# minute; several copies at once would run into the exits' 20/min-per-address limit)
+# minute; several copies at once would run into the exits' limit per address)
 done_with_last() { local p; p=$(tail -1 "$WORK/pids"); kill -CONT "$p" 2>/dev/null; kill "$p" 2>/dev/null; }
 
 works() { # works <socks-port> -> prints the exit ip, fails if pages don't load

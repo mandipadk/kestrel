@@ -16,7 +16,7 @@ use crate::{CONFIG_FILE, broker::BrokerRpcTransport};
 
 /// Process the client-to-exit bandwidth accounting protocol.
 #[tracing::instrument]
-pub async fn bw_accounting_loop(account: BwAccount, stream: picomux::Stream) -> anyhow::Result<()> {
+pub async fn bw_accounting_loop(account: BwAccount, stream: kestrel_braid::MuxStream) -> anyhow::Result<()> {
     tracing::debug!("starting accounting loop!");
     scopeguard::defer!(tracing::debug!("stopping accounting loop"));
     let (read, mut write) = tokio::io::split(stream);

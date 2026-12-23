@@ -39,6 +39,10 @@ pub struct KestrelDevice {
     /// `exit_constraint` (devices set up before there were two).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exits: Vec<KestrelExit>,
+    /// One connection per session, as before sessions could outlive their
+    /// connections: for tests, and as a way back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub single_connection: bool,
     /// The city of the exit to stay on. None: automatic (the fastest exit at
     /// connect time, and whichever answers if it stops).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -80,6 +84,7 @@ impl KestrelDevice {
             secret: hex::encode(key.to_bytes()),
             stealth: true,
             vpn_mtu: None,
+            single_connection: false,
             classical_handshake: false,
             exits: Vec::new(),
             exit_choice: None,

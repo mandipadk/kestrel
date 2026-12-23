@@ -19,7 +19,7 @@
 #   2. a wake on a link that holds everything for $HOLD seconds: connections
 #      opened at once all succeed, and no session is closed;
 #   3. every session cut, then a wake: connections opened at once all succeed
-#      (on a new session), none fails.
+#      (on a new session, or the same one over new links), none fails.
 # --expect-fail: a control run with an engine from before the fix, which must
 # fail check 3. --expect-fail-slow: a control run with an engine whose wake
 # probe gives up too soon, which must close sessions in check 2.
@@ -59,6 +59,8 @@ print(s.makefile().readline().strip())
 PY
 }
 connected() { grep -c "session connected" "$WORK/client.log"; }
+# connections made for sessions that outlive theirs (0 with an engine without them)
+links_made() { rpc kestrel_links | python3 -c 'import json, sys; print(sum(s["links_made"] for s in json.load(sys.stdin).get("result") or []))'; }
 died() { grep -c "MUX-DIED" "$WORK/client.log"; }
 
 # opens $CONNS connections at once; prints how many loaded the page
@@ -206,6 +208,7 @@ fi
 # 3. every session cut during the "sleep", then a wake at once, while the
 # last packet heard is moments old
 before_conn=$(connected)
+before_links=$(links_made)
 through "$SOCKS" https://1.1.1.1/cdn-cgi/trace 10 >/dev/null 2>&1
 kill -USR1 "$RELAY_PID"
 reply=$(rpc kestrel_network_changed '[{"reason": "wake"}]')
@@ -220,7 +223,8 @@ else
   [[ $n == "$CONNS" ]] && ok "every session cut, then a wake: $n/$CONNS connections opened at once succeed (all done in ${took}s)" \
     || bad "every session cut, then a wake: only $n/$CONNS connections succeed ($(cat "$WORK"/burst-cut-*.err 2>/dev/null | sort | uniq -c | head -3 | tr '\n' ' '))"
   (( $(connected) > before_conn )) && ok "they went over a new session ($(( $(connected) - before_conn )) dialled)" \
-    || bad "no new session was dialled after the cut"
+    || { (( $(links_made) > before_links )) && ok "the session lived on, over $(( $(links_made) - before_links )) new links"; } \
+    || bad "neither a new session nor a new link after the cut"
 fi
 through "$SOCKS" https://1.1.1.1/cdn-cgi/trace 15 >/dev/null 2>&1 && ok "pages still load afterwards" || bad "pages don't load afterwards"
 

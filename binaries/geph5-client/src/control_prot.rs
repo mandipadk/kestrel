@@ -255,6 +255,10 @@ impl ControlProtocol for ControlProtocolImpl {
         Ok(report)
     }
 
+    async fn kestrel_links(&self) -> Vec<Value> {
+        crate::session::links_report(&self.ctx)
+    }
+
     async fn kestrel_network_changed(&self, change: Value) -> Result<Value, String> {
         if self.ctx.init().kestrel_device.is_none() {
             return Err("not a Kestrel device".into());

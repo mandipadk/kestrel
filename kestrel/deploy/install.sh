@@ -47,6 +47,10 @@ for u in geph-exit.service geph-upstream-sync.service geph-upstream-sync.timer g
 done
 install -D -o root -g root -m 0644 "$SRC/geph-exit-priority.conf" /etc/systemd/system/geph-exit.service.d/priority.conf
 install -D -o root -g root -m 0644 "$SRC/system-slice-low.conf" /etc/systemd/system/system.slice.d/kestrel-low.conf
+# BBR for connections to devices; without it the exit runs on the default
+install -o root -g root -m 0644 "$SRC/kestrel-modules.conf" /etc/modules-load.d/kestrel.conf
+install -o root -g root -m 0644 "$SRC/kestrel-sysctl.conf" /etc/sysctl.d/60-kestrel.conf
+modprobe tcp_bbr && sysctl -qp /etc/sysctl.d/60-kestrel.conf || echo "no BBR on this kernel"
 systemctl daemon-reload
 systemctl enable --now geph-exit.service
 systemctl enable --now kestrel-watch.timer kestrel-drift.timer kestrel-expiry.timer

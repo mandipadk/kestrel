@@ -113,6 +113,11 @@ struct ConfigFile {
     #[serde(default = "default_true")]
     kestrel_allow_plain: bool,
 
+    /// Kestrel: whether a device's session may be carried by several
+    /// connections, and outlive them. Devices fall back when it's off.
+    #[serde(default = "default_true")]
+    kestrel_links: bool,
+
     /// Kestrel: refuse the classical (X25519-only) handshake. Turn on once
     /// every device's app uses the quantum-safe one (the page shows which).
     #[serde(default)]

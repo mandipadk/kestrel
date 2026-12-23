@@ -19,8 +19,12 @@ rules_in=(
   # this host's own connections (the disguised address's edge, the tests) are
   # not visitors: the edge limits each visitor by their real address itself
   "-i lo -j ACCEPT"
-  "-p tcp --dport $PORT -m hashlimit --hashlimit-above 20/minute --hashlimit-burst 40 --hashlimit-mode srcip --hashlimit-name kestrel_new -j DROP"
-  "-p tcp --dport $PORT -m connlimit --connlimit-above 64 --connlimit-mask 32 -j REJECT --reject-with tcp-reset"
+  # A device on a network that cuts or freezes every connection opens new ones
+  # all the time, up to 30 a second, with some 30 there at once; a few devices
+  # can share an address. (What keeps strangers out is the device key: the exit
+  # itself blocks an address after a few failed handshakes.)
+  "-p tcp --dport $PORT -m hashlimit --hashlimit-above 40/second --hashlimit-burst 120 --hashlimit-mode srcip --hashlimit-name kestrel_new -j DROP"
+  "-p tcp --dport $PORT -m connlimit --connlimit-above 128 --connlimit-mask 32 -j REJECT --reject-with tcp-reset"
   "-p tcp --dport $PORT -j ACCEPT"
 )
 rules_out=(

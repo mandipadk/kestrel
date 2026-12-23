@@ -37,7 +37,20 @@ No Geph broker, no Geph account, no paid plan.
 - **In-tunnel report.** A device can open `status.kestrel.internal` (or `shield-pause`,
   `shield-resume`) through its own tunnel to get its own Shield numbers; the engine exposes it as
   the `kestrel_exit` control method, which the apps use.
-- **Staying connected.** An idle session pings its exit every ~20 s and is dropped after three
+- **One session, many links.** A device's session is carried by several connections at once
+  (direct ones and disguised ones) and by none in particular: when the network freezes, resets
+  or blocks one, what it held is sent again on another and nothing inside the tunnel notices
+  (`libraries/kestrel-braid`). The engine watches how its links end. When a few die alike, after
+  as many bytes or as many seconds, it takes that for the network's rule, retires each link
+  just before it would be cut and has the next one ready; when the rule stops holding, it forgets
+  it (`kestrel_links`). Moving to another network keeps the session too. `kestrel_links` on the
+  control port shows the links and what was learned; `single_connection: true` for a device, or
+  `kestrel_links: false` on an exit, turns it off. Older apps and exits work as before.
+- **Lossy networks.** The exit uses BBR towards devices where the kernel has it
+  (`deploy/kestrel-sysctl.conf`), so scattered packet loss doesn't throttle a download.
+- **The lab.** `kestrel/lab` runs the real engine and exit against hostile networks and
+  checks every byte that arrives.
+- **Staying connected.** (With an exit or a device that doesn't have the above.) An idle session pings its exit every ~20 s and is dropped after three
   unanswered pings with nothing else heard (anything the exit sends counts, and pings and pongs
   go ahead of queued data, so a busy download never looks dead); the exit pings an idle device
   every minute, and TCP keepalive is on at both ends. A new stream checks the exit is there
@@ -92,8 +105,8 @@ No Geph broker, no Geph account, no paid plan.
   left in 11-14 s. The apps can pin one. Chicago pulls the device list from Frankfurt every minute
   (`pull-devices.sh`) and takes Frankfurt's release daily after it has passed there (`follow.sh`,
   rolled back if its own lockdown test fails). `live-exits-test.sh` proves automatic choice, pins
-  and failover against the live exits; `conn-rate-test.sh` checks one device stays well under the
-  firewall's 20 new connections/min per address.
+  and failover against the live exits; `conn-rate-test.sh` checks that on a good network one
+  device opens few connections, far from the firewall's limit per address.
 - **Quantum-safe tunnel.** Session keys come from X25519 and ML-KEM-768 together (`kestrel_pq.rs`);
   both hellos are signed so the KEM can't be stripped. Old apps still use the classical handshake
   until `kestrel_require_pq: true`.
@@ -150,6 +163,9 @@ No Geph broker, no Geph account, no paid plan.
 | `apps/ios`, `apps/mac`, `apps/shared` | the iPhone and Mac apps |
 | `apps/mac-cli` | the old command-line Mac client (replaced by the app, which removes it) |
 | `binaries/geph5-client/src/kestrel_disguise.rs` | the disguised link (WebSocket over HTTPS) |
+| `libraries/kestrel-braid` | one session over many links |
+| `binaries/geph5-client/src/kestrel_links.rs` | makes the links, and learns what kills them |
+| `kestrel/lab` | the hostile networks the engine is measured on |
 | `kestrel/edge` | the disguised address's server end |
 | `kestrel/watch.sh` | each exit checks the other every 5 minutes |
 | `kestrel/drift.py`, `kestrel/expiry.py` | hourly drift check, daily expiry dates |
