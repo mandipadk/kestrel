@@ -8,7 +8,9 @@
 # itself is the same build Frankfurt already tested on the packet path. Run by
 # kestrel-follow.timer daily, and by deploy-release.sh right after a deploy.
 #   follow.sh            follow Frankfurt if it moved
-#   follow.sh --force    reinstall and retest even if unchanged
+#   follow.sh --force    reinstall and retest even if unchanged, or held
+# While /opt/kestrel/hold exists (its text says why), this exit stays on the
+# release it has, for trying one here first. Delete it to follow again.
 set -uo pipefail
 K=$(cd "$(dirname "$0")" && pwd)
 OPT=/opt/kestrel
@@ -28,6 +30,12 @@ fail() {
   "$K/notify.sh" "Kestrel Chicago: $1. It keeps running the last good build." || true
   exit 1
 }
+
+if [[ -e $OPT/hold && ${1:-} != --force ]]; then
+  CUR=$(basename "$(readlink -f $OPT/current)")
+  echo "held on $CUR: $(cat $OPT/hold)"
+  report ok "Held on $CUR, not following Frankfurt: $(cat $OPT/hold)"; exit 0
+fi
 
 # last-good, not current: mid-deploy, current is a release not yet proven live
 SHA=$(ssh -o BatchMode=yes -o ConnectTimeout=8 frankfurt 'basename "$(readlink -f /opt/kestrel/last-good)"') || fail "could not reach Frankfurt"

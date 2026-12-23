@@ -104,7 +104,7 @@ No Geph broker, no Geph account, no paid plan.
   to finish an authenticated handshake (the one in use gets a 3 s head start), so a dead exit is
   left in 11-14 s. The apps can pin one. Chicago pulls the device list from Frankfurt every minute
   (`pull-devices.sh`) and takes Frankfurt's release daily after it has passed there (`follow.sh`,
-  rolled back if its own lockdown test fails). `live-exits-test.sh` proves automatic choice, pins
+  rolled back if its own lockdown test fails; not while `/opt/kestrel/hold` exists there). `live-exits-test.sh` proves automatic choice, pins
   and failover against the live exits; `conn-rate-test.sh` checks that on a good network one
   device opens few connections, far from the firewall's limit per address.
 - **Quantum-safe tunnel.** Session keys come from X25519 and ML-KEM-768 together (`kestrel_pq.rs`);
