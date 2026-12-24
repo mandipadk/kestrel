@@ -70,9 +70,12 @@ No Geph broker, no Geph account, no paid plan.
   every session (on a wake, only those that stop answering; for "addresses", none), drops the
   retry backoff, and (except for "addresses") rechecks which exit is fastest a few seconds
   later. On a wake, a session counts as stopped once it has not answered for 12 seconds over
-  three pings. When the answer names a disguised address on another host than the tunnel
-  looked up (or refuses a lookup as stale), the tunnel looks the new host up at once and sends
-  it in one more call with reason "addresses"; it doesn't follow that call's answer up again.
+  three pings. The tunnel makes this call at once, without addresses, and looks the disguised
+  addresses up alongside (once more after 2 seconds if nothing answers); it hands them over in
+  a second call with reason "addresses", on which a session that is cut off tries again right
+  away. When that answer names a disguised address on another host than the tunnel looked up
+  (or refuses a lookup as stale), the tunnel looks the new host up and sends it in one more
+  "addresses" call; it doesn't follow that call's answer up again.
   Answer: `{"closed_sessions": n, "disguise_addrs_set": [city, ...], "errors": [...],
   "disguises": {"<city>": "wss://..."}}`.
 - **Apps.** iPhone and Mac (SwiftUI, shared code in `apps/shared`), with Shield, the link

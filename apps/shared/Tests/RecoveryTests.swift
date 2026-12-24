@@ -286,6 +286,104 @@ final class RecoveryTests: XCTestCase {
         XCTAssertEqual(found["Chicago"]?.first, "127.0.0.1:8443")
     }
 
+    /// What a `NetworkChange` did, in order, with an engine and lookups made up here.
+    private final class ChangeLog {
+        private let lock = NSLock()
+        private var told: [(reason: String, addrs: [String: [String]], urls: [String: String], at: Date)] = []
+        private var asked: [[String]] = []
+        func tell(_ reason: String, _ addrs: [String: [String]], _ urls: [String: String]) {
+            lock.withLock { told.append((reason, addrs, urls, Date())) }
+        }
+        func ask(_ exits: [[String: Any]]) -> Int {
+            lock.withLock { asked.append(exits.compactMap { $0["city"] as? String }); return asked.count }
+        }
+        var tells: [(reason: String, addrs: [String: [String]], urls: [String: String], at: Date)] { lock.withLock { told } }
+        var lookups: [[String]] { lock.withLock { asked } }
+    }
+
+    private let twoExits: [[String: Any]] = [
+        ["city": "Chicago", "endpoint": "192.0.2.1:443", "disguise": "wss://edge-c.example/a"],
+        ["city": "Frankfurt", "endpoint": "192.0.2.2:443", "disguise": "wss://edge-f.example/b"],
+    ]
+
+    func testANetworkChangeRedialsBeforeTheLookupsAnswer() {
+        let log = ChangeLog(), queue = DispatchQueue(label: "change")
+        let change = NetworkChange(exits: twoExits, queue: queue, tell: { log.tell($0, $1, $2); return [:] }, lookUp: { exits, interface in
+            XCTAssertEqual(interface, 7)
+            _ = log.ask(exits)
+            Thread.sleep(forTimeInterval: 1)
+            return ["Chicago": ["192.0.2.9:443"]]
+        })
+        let start = Date()
+        XCTAssertTrue(queue.sync { change.happened("network-change", interface: 7) })
+        XCTAssertLessThan(Date().timeIntervalSince(start), 0.5, "the redial waited for the lookups")
+        XCTAssertEqual(log.tells.map(\.reason), ["network-change"])
+        XCTAssertEqual(log.tells[0].addrs, [:])
+        // and the queue stays free for health checks meanwhile
+        let asked = Date()
+        queue.sync {}
+        XCTAssertLessThan(Date().timeIntervalSince(asked), 0.5)
+        Thread.sleep(forTimeInterval: 1.5)
+        XCTAssertEqual(log.tells.map(\.reason), ["network-change", Engine.addressesReason])
+        XCTAssertEqual(log.tells[1].addrs, ["Chicago": ["192.0.2.9:443"]])
+        XCTAssertEqual(log.tells[1].urls, ["Chicago": "wss://edge-c.example/a"], "only what was found")
+    }
+
+    func testAddressesFromTheLastNetworkAreDropped() {
+        let log = ChangeLog(), queue = DispatchQueue(label: "change")
+        let change = NetworkChange(exits: twoExits, queue: queue, tell: { log.tell($0, $1, $2); return [:] }, lookUp: { exits, interface in
+            _ = log.ask(exits)
+            Thread.sleep(forTimeInterval: interface == 1 ? 0.8 : 0.1)
+            return ["Chicago": ["192.0.2.\(interface):443"]]
+        })
+        queue.sync { _ = change.happened("network-change", interface: 1) }
+        queue.sync { _ = change.happened("network-change", interface: 2) }
+        Thread.sleep(forTimeInterval: 1.5)
+        XCTAssertEqual(log.lookups.count, 2)
+        XCTAssertEqual(log.tells.filter { $0.reason == Engine.addressesReason }.map(\.addrs), [["Chicago": ["192.0.2.2:443"]]])
+    }
+
+    func testALookupWithoutAnAnswerIsTriedOnceMore() {
+        for answersSecondTime in [true, false] {
+            let log = ChangeLog(), queue = DispatchQueue(label: "change")
+            let change = NetworkChange(exits: twoExits, queue: queue, retryAfter: 0.1, tell: { log.tell($0, $1, $2); return [:] }, lookUp: { exits, _ in
+                log.ask(exits) == 2 && answersSecondTime ? ["Chicago": ["192.0.2.9:443"]] : [:]
+            })
+            queue.sync { _ = change.happened("network-change", interface: 1) }
+            Thread.sleep(forTimeInterval: 0.8)
+            XCTAssertEqual(log.lookups.count, 2)
+            XCTAssertEqual(log.tells.map(\.reason), ["network-change"] + (answersSecondTime ? [Engine.addressesReason] : []))
+        }
+    }
+
+    func testADisguiseThatMovedIsLookedUpOnceMoreAndNeverLoops() {
+        let log = ChangeLog(), queue = DispatchQueue(label: "change")
+        var n = 0
+        // an engine that names yet another host for Chicago every time
+        let change = NetworkChange(exits: twoExits, queue: queue, retryAfter: 0.1, tell: {
+            log.tell($0, $1, $2)
+            n += 1
+            return ["disguises": ["Chicago": "wss://edge-\(n).example/a", "Frankfurt": "wss://edge-f.example/b"]]
+        }, lookUp: { exits, _ in
+            _ = log.ask(exits)
+            return Engine.disguiseAddresses(exits: exits) { $0.map { _ in ["192.0.2.9:443"] } }
+        })
+        queue.sync { _ = change.happened("wake", interface: 1) }
+        Thread.sleep(forTimeInterval: 0.8)
+        XCTAssertEqual(log.lookups, [["Chicago", "Frankfurt"], ["Chicago"]])
+        XCTAssertEqual(log.tells.map(\.reason), ["wake", Engine.addressesReason, Engine.addressesReason])
+        XCTAssertEqual(log.tells[1].urls["Chicago"], "wss://edge-1.example/a", "the engine's own list is what gets looked up")
+    }
+
+    func testAnEngineThatCantRedialIsNotSentAddresses() {
+        let log = ChangeLog(), queue = DispatchQueue(label: "change")
+        let change = NetworkChange(exits: twoExits, queue: queue, tell: { log.tell($0, $1, $2); return nil }, lookUp: { exits, _ in _ = log.ask(exits); return [:] })
+        XCTAssertFalse(queue.sync { change.happened("wake", interface: 1) })
+        Thread.sleep(forTimeInterval: 0.3)
+        XCTAssertEqual(log.lookups, [])
+        XCTAssertEqual(log.tells.count, 1)
+    }
+
     func testTheEngineConfigHasNoTaskLimit() throws {
         // the engine's pool closes the oldest flow first and every DNS lookup
         // is a flow: a cap would close long-lived connections while browsing

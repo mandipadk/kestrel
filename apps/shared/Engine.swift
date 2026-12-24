@@ -387,6 +387,93 @@ enum ScopedLookup {
     }
 }
 
+/// What happens when the network under the tunnel changes: the engine is told
+/// at once, so it dials again with the disguised addresses it has, and those
+/// addresses are looked up alongside and handed over when they come. A lookup
+/// can take seconds (just after joining a network it often gets no answer),
+/// and nothing waits for it.
+///
+/// Everything here runs on `queue`, except the lookups.
+final class NetworkChange {
+    /// Tells the engine (`Engine.networkChanged`); nil when it can't take it.
+    typealias Tell = (_ reason: String, _ addrs: [String: [String]], _ urls: [String: String]) -> [String: Any]?
+    /// Each exit's disguised addresses by city, asked on an interface.
+    typealias LookUp = (_ exits: [[String: Any]], _ interface: UInt32) -> [String: [String]]
+
+    /// The exits as the engine knows them.
+    private(set) var exits: [[String: Any]]
+    private let queue: DispatchQueue
+    private let lookups = DispatchQueue(label: "dev.mandip.kestrel.tunnel.lookups", attributes: .concurrent)
+    private let tell: Tell
+    private let lookUp: LookUp
+    private let note: (String) -> Void
+    private let retryAfter: TimeInterval
+    /// Counts the changes: what was looked up on an earlier network is dropped.
+    private var change = 0
+
+    init(exits: [[String: Any]], queue: DispatchQueue, retryAfter: TimeInterval = 2,
+         tell: @escaping Tell, lookUp: @escaping LookUp, note: @escaping (String) -> Void = { _ in }) {
+        self.exits = exits
+        self.queue = queue
+        self.retryAfter = retryAfter
+        self.tell = tell
+        self.lookUp = lookUp
+        self.note = note
+    }
+
+    /// The network changed, or the device woke. Whether the engine took it.
+    @discardableResult
+    func happened(_ reason: String, interface: UInt32) -> Bool {
+        change += 1
+        guard let reply = tell(reason, [:], [:]) else { return false }
+        follow(reply)
+        findAddresses(of: exits, interface: interface, change: change, retry: true, again: true)
+        return true
+    }
+
+    /// Looks `asked` up and hands the engine what was found, in a call that
+    /// closes no sessions. `retry`: once more if nothing answers. `again`:
+    /// the engine's answer may name a disguised address on another host than
+    /// the one looked up (or refuse a lookup as stale); those are looked up
+    /// in turn, once, so this can't loop.
+    private func findAddresses(of asked: [[String: Any]], interface: UInt32, change: Int, retry: Bool, again: Bool) {
+        let lookedUp = Engine.disguiseURLs(exits: asked)
+        guard !lookedUp.isEmpty else { return }
+        lookups.async { [weak self] in
+            guard let self else { return }
+            let addrs = self.lookUp(asked, interface)
+            self.queue.async {
+                guard change == self.change else { return }
+                guard !addrs.isEmpty else {
+                    self.note("no disguised address resolved\(retry ? "; trying once more" : "")")
+                    guard retry else { return }
+                    self.queue.asyncAfter(deadline: .now() + self.retryAfter) {
+                        guard change == self.change else { return }
+                        self.findAddresses(of: self.exits, interface: interface, change: change, retry: false, again: again)
+                    }
+                    return
+                }
+                let reply = self.tell(Engine.addressesReason, addrs, lookedUp.filter { addrs[$0.key] != nil })
+                self.note("disguised addresses for \(addrs.count) exits; engine \(reply != nil ? "took them" : "did not answer")")
+                guard let reply else { return }
+                self.follow(reply)
+                guard again else { return }
+                let cities = Set(Engine.citiesToLookUpAgain(reply: reply, lookedUp: lookedUp).map { $0.lowercased() })
+                let moved = self.exits.filter { ($0["city"] as? String).map { cities.contains($0.lowercased()) } ?? false }
+                self.findAddresses(of: moved, interface: interface, change: change, retry: false, again: false)
+            }
+        }
+    }
+
+    /// The engine learns exits and new disguised addresses from the exits'
+    /// reports: keep its list.
+    private func follow(_ reply: [String: Any]) {
+        if let disguises = reply["disguises"] as? [String: String] {
+            exits = Engine.exits(exits, withDisguises: disguises)
+        }
+    }
+}
+
 struct EngineError: LocalizedError {
     let message: String
     init(_ message: String) { self.message = message }

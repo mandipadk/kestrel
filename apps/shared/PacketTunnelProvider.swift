@@ -11,8 +11,8 @@ import os
 /// it says Connecting until the first one (up to `firstSessionWait`), and
 /// `reasserting` whenever it has none, so the system and the app never show
 /// Connected while nothing gets through. After sleep and on every network
-/// change it looks the disguised addresses up again on the new network and
-/// tells the engine to dial again at once.
+/// change it tells the engine to dial again at once, and looks the disguised
+/// addresses up again on the new network alongside.
 final class PacketTunnelProvider: NEPacketTunnelProvider {
     private let log = Logger(subsystem: "dev.mandip.kestrel", category: "tunnel")
     /// Read by the packet threads, the health queue and the provider's own.
@@ -41,8 +41,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var pendingChange: DispatchWorkItem?
     /// The Wi-Fi or cellular interface, for lookups outside the tunnel.
     private var physicalInterface: UInt32 = 0
-    /// The exits as the engine got them (for looking their disguised addresses up again).
-    private var exits: [[String: Any]] = []
+    /// Redials after a network change. Set before the engine is watched.
+    private var change: NetworkChange?
     private var lastReset: (at: Date, reason: String, accepted: Bool)?
 
     override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
@@ -96,7 +96,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
             Self.engineStarted = true
             self.running = true
-            self.exits = Self.exits(inConfig: config)
+            self.change = NetworkChange(
+                exits: Self.exits(inConfig: config), queue: self.queue,
+                tell: { [weak self] reason, addrs, urls in
+                    guard self?.running == true else { return nil }
+                    return Engine.networkChanged(reason: reason, disguiseAddrs: addrs, disguiseURLs: urls)
+                },
+                lookUp: { exits, interface in
+                    Engine.disguiseAddresses(exits: exits) { ScopedLookup.resolveAll($0, interface: interface) }
+                },
+                note: { [weak self] in self?.log.info("\($0, privacy: .public)") })
             self.readFromSystem()
             self.startWritingToSystem()
             self.watchNetwork()
@@ -265,52 +274,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         queue.asyncAfter(deadline: .now() + 1, execute: work)
     }
 
-    /// Looks the disguised addresses up again on the network now under the
-    /// tunnel and tells the engine to dial again. On `queue`.
+    /// Tells the engine to dial again on the network now under the tunnel;
+    /// the disguised addresses are looked up there alongside. On `queue`.
     private func networkChanged(_ reason: String) {
-        guard running else { return }
-        let interface = physicalInterface
-        let lookedUp = Engine.disguiseURLs(exits: exits)
-        let addrs = Engine.disguiseAddresses(exits: exits) { ScopedLookup.resolveAll($0, interface: interface) }
-        let urls = lookedUp.filter { addrs[$0.key] != nil }
-        let reply = Engine.networkChanged(reason: reason, disguiseAddrs: addrs, disguiseURLs: urls)
-        let accepted = reply != nil
-        // the engine learns exits and new disguised addresses from the exits'
-        // reports: follow its list
-        if let disguises = reply?["disguises"] as? [String: String] {
-            exits = Engine.exits(exits, withDisguises: disguises)
-        }
+        guard running, let change else { return }
+        let accepted = change.happened(reason, interface: physicalInterface)
         lastReset = (Date(), reason, accepted)
-        log.info("\(reason, privacy: .public): disguised addresses for \(addrs.count) exits; engine reset \(accepted ? "done" : "not supported", privacy: .public)")
-        if let reply { lookUpNewDisguises(after: reply, lookedUp: lookedUp) }
+        log.info("\(reason, privacy: .public): engine reset \(accepted ? "done" : "not supported", privacy: .public)")
         checkHealth()
-    }
-
-    /// The engine's answer named a disguised address on a host the tunnel
-    /// didn't look up (or refused a lookup as stale), so the engine has no
-    /// usable address for it: look those hosts up now and hand them over in
-    /// one more call that closes no sessions. That call's answer is only
-    /// followed (its list kept), never looked up again, so this can't loop.
-    /// On `queue`.
-    private func lookUpNewDisguises(after reply: [String: Any], lookedUp: [String: String]) {
-        let cities = Set(Engine.citiesToLookUpAgain(reply: reply, lookedUp: lookedUp).map { $0.lowercased() })
-        guard !cities.isEmpty else { return }
-        let changed = exits.filter { exit in
-            guard let city = exit["city"] as? String else { return false }
-            return cities.contains(city.lowercased())
-        }
-        let interface = physicalInterface
-        let addrs = Engine.disguiseAddresses(exits: changed) { ScopedLookup.resolveAll($0, interface: interface) }
-        guard !addrs.isEmpty else {
-            log.info("new disguised addresses for \(cities.count) exits did not resolve")
-            return
-        }
-        let urls = Engine.disguiseURLs(exits: changed).filter { addrs[$0.key] != nil }
-        let again = Engine.networkChanged(reason: Engine.addressesReason, disguiseAddrs: addrs, disguiseURLs: urls)
-        if let disguises = again?["disguises"] as? [String: String] {
-            exits = Engine.exits(exits, withDisguises: disguises)
-        }
-        log.info("looked up new disguised addresses for \(addrs.count) exits; engine \(again != nil ? "took them" : "did not answer", privacy: .public)")
     }
 
     /// The exit list in a prepared engine config.

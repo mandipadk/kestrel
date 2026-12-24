@@ -68,6 +68,7 @@ struct Shared {
     used: AtomicBool,
     woken: AtomicBool,
     network_changed: AtomicBool,
+    new_addresses: AtomicBool,
     alone_since: Mutex<Option<Instant>>,
     links_made: AtomicU64,
     links_lost: AtomicU64,
@@ -133,6 +134,7 @@ pub async fn start(
         used: AtomicBool::new(false),
         woken: AtomicBool::new(false),
         network_changed: AtomicBool::new(false),
+        new_addresses: AtomicBool::new(false),
         alone_since: Mutex::new(None),
         links_made: AtomicU64::new(1),
         links_lost: AtomicU64::new(0),
@@ -230,6 +232,13 @@ impl Links {
         self.shared.poke.notify_one();
     }
 
+    /// Disguised addresses were just looked up: a session that is cut off
+    /// tries them now rather than after its next wait. Dials under way go on.
+    pub fn new_addresses(&self) {
+        self.shared.new_addresses.store(true, Ordering::Relaxed);
+        self.shared.poke.notify_one();
+    }
+
     /// For the apps and for diagnosis.
     pub fn report(&self) -> serde_json::Value {
         let (waiting, resent) = self.session.backlog();
@@ -300,6 +309,11 @@ impl Keep {
                 hung_up.clear();
                 leave_at = None;
                 others_at = Some(now + TRY_OTHERS_AFTER);
+            }
+            if self.shared.new_addresses.swap(false, Ordering::Relaxed)
+                && keeper.alone_since().is_some()
+            {
+                keeper.retry_now();
             }
             if woken || changed || keeper.alone_since().is_some() {
                 // (the exit may have told of a disguised address in the meantime)

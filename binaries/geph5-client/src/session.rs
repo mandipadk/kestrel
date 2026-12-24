@@ -776,6 +776,16 @@ impl SessionPool {
         }
     }
 
+    /// Disguised addresses were just looked up: sessions that outlive their
+    /// connections and have none left try again now.
+    fn new_addresses(&self) {
+        for s in self.inner.lock().sessions.iter() {
+            if let Mux::Links(links) = &*s.mux {
+                links.new_addresses();
+            }
+        }
+    }
+
     /// Kestrel: checks every session on exit `idx` is still answering.
     fn probe_exit(&self, idx: usize) {
         for s in self.inner.lock().sessions.iter() {
@@ -815,7 +825,10 @@ pub(crate) fn reconnect(ctx: &AnyCtx<Config>, reason: &str) -> usize {
             pool.probe_all_after_sleep();
             0
         }
-        "addresses" => 0,
+        "addresses" => {
+            pool.new_addresses();
+            0
+        }
         // a session that can move to the new network does
         _ => {
             crate::kestrel_links::forget_network(ctx);
